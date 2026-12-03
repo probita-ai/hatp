@@ -70,6 +70,8 @@ Nothing else changes version. An ordinary transaction Plan still carries `"hatp"
 
 The Recorder sits on the path between the agent and its tool servers. Agents need no changes.
 
+**Over MCP**, the Recorder is an MCP server the agent connects to in place of its tool servers. It offers their tools as its own, and forwards each `tools/call` with journal context. The agent gets the tool's result. The compensation token never reaches the agent: it is the Recorder's, bound to the Recorder's session (J§5.2). What the agent can see of the journal is the run, the entry and its undo window. A Recorder refusal reaches the agent as the HATP error it is (`UNDO_POLICY_BLOCKED`, `APPROVAL_REQUIRED`, or the participant's own). A call recorded in doubt (J§5.4) reaches it as `OUTCOME_UNKNOWN`, never as "not performed", so the agent doesn't simply try again. Tools whose names clash between servers MUST be told apart (the reference binding prefixes them), never routed by guess.
+
 ---
 
 ## 4. Declaring reversibility
@@ -326,6 +328,7 @@ A Recorder that crashes must lose no entry and break no chain. It keeps a durabl
 | Each entry and event, as chained | anyone is told about it, by a tool result or a Run Record |
 | The run's close | the closing Run Record is issued |
 | A reversal's decision: the Plan and its digest, the approvals and receipts so far, the signed decision, and the Reversal Record's events | the first compensation |
+| A reversal's signed Reversal Record | its `reversal` event is chained |
 
 The intent keeps the arguments even when entries omit them (J§6.1), because a retry must send exactly the same call. The log falls under the organisation's retention policy, like Run Records (J§12).
 
@@ -347,6 +350,7 @@ On restart, the Recorder recovers each run from its log, and refuses any run who
    - it compensates every branch again, in Plan order. `compensate` is idempotent (§7.4), so a branch already reversed returns its receipt.
 
    A reversal that wasn't yet decided at the crash is abandoned. Nothing was compensated, and whoever asked can ask again.
+5. **Reversals that ended.** The Recorder restores each logged Reversal Record, so `hatp/txn/status` (J§10.2) still answers for a reversal that ended before the crash.
 
 The recovered entries keep the run's `seq` and chain, so a recovered Run Record verifies like any other.
 
@@ -427,7 +431,7 @@ The Recorder expands the request:
 
 1. Start with the requested entries.
 2. Add every later entry that depends on one of them, transitively (`dependsOn`, J§6.1). Undoing e2 while keeping e5, which was built on e2's result, would leave e5 pointing at something that no longer exists. The Reversal Plan shows why each added entry is there, with the link's `source`, so the approver can tell a declared dependency from a guessed one.
-3. Split the result into **reversible** entries (`compensate`, window still open), **irreversible** ones (`none`, `unknown`, in doubt (J§5.4), or window closed), and **unresolved** ones (failed an intake check, J§6.1). An unresolved entry is not compensated, and neither is anything that depends on it.
+3. Split the result into **reversible** entries (`compensate`, window still open), **irreversible** ones (`none`, `unknown`, in doubt (J§5.4), window closed, already reversed, or held by another reversal that hasn't ended), and **unresolved** ones (failed an intake check, J§6.1). An unresolved entry is not compensated, and neither is anything that depends on it. An entry belongs to at most one unfinished reversal: two requests close together must not compensate it twice, nor build plans that each assume the other's entry is still live.
 4. List the **readers since**: entries in *other* runs, recorded after a reversed entry, whose `effect.uses` names its `effect.resource` (`declared`) or whose arguments reference it (`inferred`). They read the value the reversal is about to change. Nothing in this list is reversed. It tells the approver whom to notify, the way `sideEffects` does. The Recorder can list only calls that passed through it. That includes an agent's memory when the memory is a tool server reached through the Recorder: a recall is an ordinary entry, and its `effect.uses` puts it in this list like any other read. What an agent keeps to itself, in its context or a store the Recorder doesn't front, is outside its view. The Recorder can't tell that a reader is missing, so the agent host or the organisation declares, per agent, whether its memory passes through the Recorder: `recorded`, `unrecorded`, or `unknown`, the default. The Plan's `unseenMemory` names each agent active since the earliest change, the run's own agent included, whose memory isn't `recorded`: for those, the readers-since list may be incomplete, and the Plan says so instead of implying the list is whole.
 
 ### 8.3 Check
@@ -542,7 +546,20 @@ Reversing that run (J§8) is how a human takes back a transaction that committed
 
 ### 10.2 `hatp/journal/reverse` (Recorder)
 
-Request as in J§8.1. Returns `{ "reversalId", "state": "PREPARING", "plan", "planDigest" }`, or `{ "state": "NOTHING_TO_REVERSE", "notReversible": [ … ], "unresolved": [ … ] }` when the reversal set has no reversible entry. Progress and the final Reversal Record come through `hatp/txn/status` with `txnId` = `reversalId`.
+Request as in J§8.1. Returns `{ "reversalId", "state": "PREPARING", "plan", "planDigest" }`, or `{ "state": "NOTHING_TO_REVERSE", "notReversible": [ … ], "unresolved": [ … ] }` when the reversal set has no reversible entry. It answers once the Plan is built, after the checks (J§8.3) and before anyone is asked: approval can take hours.
+
+Progress and the final Reversal Record come through `hatp/txn/status` with `txnId` = `reversalId`:
+
+```json
+{ "txnId": "rev_01JBD0…", "reversalId": "rev_01JBD0…", "runId": "run_01JBC4…",
+  "state": "NEEDS_ATTENTION", "plan": { … }, "planDigest": "sha256:…",
+  "outcomes": { "e5": "reversed", "e2": "failed" },
+  "record": { "type": "hatp.record", … } }
+```
+
+`state` is `PREPARING` while approvers decide, `COMMITTING` while compensating, then `COMMITTED`, `ABORTED` or `NEEDS_ATTENTION` (J§8.5), with `outcomes` and the signed `record`. A reversal that stopped without a record carries `error`: `ABORTED` if it stopped before its decision was logged, so nothing was compensated, and `NEEDS_ATTENTION` if after.
+
+Recorders MUST authorise both methods. A caller may ask about a reversal only if it may read the run (J§10.1), and gets `TXN_UNKNOWN` otherwise, as for a reversal that doesn't exist. A caller may ask for a reversal only as itself: the Recorder MUST check that `requestedBy` is who the session authenticated as, and refuses otherwise with `AUTHORITY_INSUFFICIENT`. Whoever asks is the Plan's `onBehalfOf`, the one person who can't approve it (J§8.4), so a false `requestedBy` would let someone approve their own reversal.
 
 ### 10.3 `hatp/journal/check` (participant)
 
@@ -602,6 +619,8 @@ New `hatpCode` values (§10.1):
 | Threat | Mitigation |
 |---|---|
 | Agent skips the journal by calling tool servers directly | The Recorder SHOULD be the only network path from the agent to its tool servers, and SHOULD run outside the agent's control. A participant MAY refuse direct calls from agent identities that lack `hatp/journal` context. |
+| Agent picks its own run or principal | The Recorder sets the run's `agent` and `onBehalfOf` from the session it authenticated, never from anything the agent sends (J§3). |
+| Someone asks for a reversal in another's name, to approve it themselves | `requestedBy` MUST be who the session authenticated as (J§10.2). |
 | Stolen compensation token used to destroy work | Tokens are bound to the Recorder's authenticated session (J§5.2); participants MUST reject them from anyone else. |
 | Malicious reversal of legitimate work | Reversals are approved Plans; approval is required when someone other than the principal asks (J§8.4); the Human Gateway enforces separation of duties (§10.2). |
 | Reversal overwrites newer human edits | Every journal compensation carries `ifVersion` or `force`; `force` only after a human sees the conflict or is told the entry is unversioned (J§8.6, J§10.4). Unversioned operations are not run without asking (J§7). |

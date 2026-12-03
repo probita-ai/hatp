@@ -141,6 +141,11 @@ npm run demo:mcp
 
 # An approval-gated charge_card and a paid tool (Human Gateway SEP)
 npm run demo:gated
+
+# Undo part of an agent's run from the browser: open http://localhost:4322
+npm run demo:undo
+npm run demo:undo -- --auto                       # undo from step 2 and approve, no browser
+npm run demo:undo -- --auto --scenario=conflict   # someone edits the deal first → UNDO_CONFLICT, nothing overwritten
 ```
 
 Each browser-demo run writes a signed, hash-chained Transaction Record to `demo/out/` and verifies it offline.
@@ -267,17 +272,25 @@ Shipped in 0.3.1: tool servers that survive restarts, and what the Journal promi
 
 Upgrading from 0.3.0? See [the upgrade notes](sdk/README.md#upgrading-to-031).
 
+Shipped in 0.3.2: the Journal end to end over MCP, with an unmodified agent.
+
+- **The Recorder as an MCP proxy** (#122): `serveRecorderProxy(server, recorder, { backends, run })` in `hatp-mcp`. The agent connects to the Recorder instead of its tool servers and sees their tools. Every call is journaled and gated by the policy. Compensation tokens stay with the Recorder.
+- **Undo over MCP** (#121): `hatp/journal/reverse` answers with the Reversal Plan at once, and `hatp/txn/status` follows the reversal to its signed record. In the SDK: `recorder.startReversal()`, `recorder.reversal(id)` and `recorder.reversalDone(id)`. A session may ask only as itself, and two reversals never take back the same entry.
+- **The undo demo** (#60): `npm run demo:undo`. Dana undoes an agent's run from step 2 in the browser, and Erin approves it. The meeting and the deal change are reversed, the email is listed as not reversible, and `--scenario=conflict` shows `UNDO_CONFLICT` when someone edits the deal first.
+
+Upgrading from 0.3.1? See [the upgrade notes](sdk/README.md#upgrading-to-032).
+
 Next:
 
-- **0.3.x:** `hatp/journal/reverse` over MCP (#121), the Recorder as an MCP proxy in front of an agent's tool servers (#122), the undo demo, a conformance suite and effect previews. Live calls and the A2A binding follow in v0.4. See spec [§11](spec/hatp-v0.1.md).
+- **0.3.x:** a conformance suite, effect previews, key rotation, and erasure that keeps hash chains intact. Live calls and the A2A binding follow in v0.4. See spec [§11](spec/hatp-v0.1.md).
 
-## Status and known gaps (0.3.1)
+## Status and known gaps (0.3.2)
 
 - A coordinator recovers from its decision log (`recover`, `readFileLog`), and a gateway from its `stateLog` (`recover`, `readGatewayLog`). An ask waiting through an MCP task does not survive a gateway restart: the task stays `working` until the requester gives up at `decideBy`. Without `pending`, a gateway holds `prepare` open, and a restart drops it: the coordinator's `prepare` fails and the transaction aborts.
 - A deferred vote that was still open at a restart is asked again from the start. A human who clicked while the gateway was down has to decide again.
 - A participant's cost is only checked if its operation reports `amount` from `prepare`. The spec requires this, but nothing can detect an operation that doesn't.
 - Approvals in the demo are `gateway-attested` with a simulated click unless you run it with `--passkey`, which approves with a real passkey in the browser (`human-signed`, spec §8.4.1).
-- A Recorder recovers from its log (`recover`, `readRecorderLog`). A reversal that was still waiting for approval at a crash is abandoned: nothing was compensated, and it has to be asked for again.
+- A Recorder recovers from its log (`recover`, `readRecorderLog`), and still reports reversals that ended before the crash. A reversal that was still waiting for approval at a crash is abandoned: nothing was compensated, and it has to be asked for again.
+- The Recorder proxy forwards tools only. An agent that also needs a server's resources or prompts has to reach them some other way, which skips the journal for them. It doesn't pass on cancellation: a call the agent cancels still runs, and is journaled.
 - A tool server keeps compensation tokens, and the record that makes a repeated call safe, in `journalState`. Since 0.3.1 that can be durable (`JournalFileStore`), so a restart neither loses the undo nor runs a repeated call twice. Without a store it stays in memory. A server running as several replicas needs one shared store, which the file store isn't (spec J§14, open issue 9).
-- Reversals over MCP (`hatp/journal/reverse`) aren't served yet (#121). For now a Recorder reverses through its own API, `recorder.reverse()`.
 - The bare npm name `hatp` is taken by an unrelated package; this SDK is published as `hatp-protocol`.
