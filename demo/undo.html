@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HATP Undo</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#16181d; --muted:#626a77; --line:#e3e6eb; --accent:#2f5bea; --ok:#0f8a4b; --bad:#c62f3a; --warn:#a86500; --agent:#fff7e6; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111317; --card:#1a1d23; --text:#e8eaee; --muted:#9aa2ae; --line:#2b3039; --accent:#7c9cff; --ok:#3ccf83; --bad:#ff6b76; --warn:#f0b13c; --agent:#2a2416; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:0 0 10px; display:flex; justify-content:space-between; align-items:baseline; gap:12px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px; margin-bottom:16px; }
+  .who { font-size:12px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; }
+  .sys { border:1px solid var(--line); border-radius:8px; padding:10px 12px; font-size:14px; }
+  .sys b { display:block; font-size:12px; color:var(--muted); font-weight:500; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; }
+  .tag { font-size:12px; padding:2px 8px; border-radius:99px; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
+  .tag.compensate { color:var(--ok); border-color:var(--ok); } .tag.none, .tag.unknown { color:var(--bad); border-color:var(--bad); }
+  .tag.reversed { background:var(--ok); border-color:var(--ok); color:#fff; } .tag.failed, .tag.unknown-outcome { background:var(--bad); border-color:var(--bad); color:#fff; } .tag.skipped { color:var(--warn); border-color:var(--warn); }
+  button { font:inherit; font-size:14px; padding:6px 12px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--text); cursor:pointer; }
+  button.big { padding:10px 18px; font-size:15px; }
+  button.approve { background:var(--ok); border-color:var(--ok); color:#fff; }
+  button.reject, button.undo { color:var(--bad); border-color:var(--bad); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .muted { color:var(--muted); font-size:13px; }
+  .agent { background:var(--agent); border-radius:8px; padding:10px 12px; font-size:14px; margin:10px 0; }
+  .agent small { display:block; color:var(--warn); font-weight:600; text-transform:uppercase; letter-spacing:.04em; font-size:11px; }
+  ol.steps { margin:6px 0 10px; padding-left:22px; } ol.steps li { margin:4px 0; }
+  ul.plain { margin:6px 0 10px; padding-left:18px; }
+  .digest { font-family:ui-monospace,Menlo,monospace; font-size:12px; color:var(--muted); word-break:break-all; }
+  .actions { display:flex; gap:10px; margin-top:12px; }
+  .state { font-weight:600; } .state.COMMITTED { color:var(--ok); } .state.ABORTED { color:var(--warn); } .state.NEEDS_ATTENTION { color:var(--bad); }
+  ol.log { list-style:none; margin:0; padding:0; font-size:13px; }
+  ol.log li { padding:4px 0; border-bottom:1px dashed var(--line); display:flex; gap:10px; }
+  ol.log time { color:var(--muted); font-variant-numeric:tabular-nums; }
+  .edited { color:var(--warn); font-weight:600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Undo part of an agent's run</h1>
+  <p class="sub">A sales agent worked through the Recorder. Every call it made is journaled with how to undo it. You are Dana, who it acted for, and Erin, the team lead who approves undos.</p>
+  <div class="card"><h2>The systems <button onclick="post('/edit')" title="Someone changes the deal after the agent did">Eve edits the deal</button></h2><div id="systems" class="grid"></div></div>
+  <div class="card"><h2><span>Agent run <span id="runid" class="muted"></span></span><span class="who">Dana</span></h2><div id="run"></div></div>
+  <div id="plan"></div>
+  <div id="asks"></div>
+  <div class="card"><h2>Log</h2><ol class="log" id="log"></ol></div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (ch) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" }[ch]));
+const short = (uri) => String(uri).replace(/^mcp:\/\//, "").replace(/\/hatp$/, "").replace(/^(agent|human):\/\/acme\.com\//, "");
+const when = (iso) => iso ? new Date(iso).toLocaleDateString(undefined, { month:"short", day:"numeric" }) : "";
+const post = async (url, body) => { const r = await fetch(url, { method:"POST", body: JSON.stringify(body ?? {}) }); if (!r.ok) alert((await r.json().catch(() => ({}))).error ?? r.statusText); refresh(); };
+const outcomeTag = (o) => o ? `<span class="tag ${o === "unknown" ? "unknown-outcome" : o}">${o}</span>` : "";
+
+function render(s) {
+  const d = s.systems.deal;
+  $("systems").innerHTML = `
+    <div class="sys"><b>CRM · deal ${esc(d.id)}</b>Stage <strong>${esc(d.stage)}</strong> <span class="muted">v${d.version}</span>${d.editedBy ? ` <span class="edited">edited by ${esc(d.editedBy)}</span>` : ""}</div>
+    <div class="sys"><b>Calendar</b>${s.systems.meetings.map((m) => `${esc(m.title)} · ${esc(m.at)} <span class="tag ${m.status === "booked" ? "compensate" : ""}">${m.status}</span>`).join("<br>") || '<span class="muted">nothing booked</span>'}</div>
+    <div class="sys"><b>Outbox</b>${s.systems.outbox.map((m) => `To ${esc(m.to)}: ${esc(m.subject)}`).join("<br>") || '<span class="muted">nothing sent</span>'}</div>`;
+
+  const run = s.run;
+  $("runid").textContent = run ? `${run.runId} · ${short(run.agent)} for ${short(run.onBehalfOf)} · record verified: ${run.verified ? "yes" : "no"}` : "";
+  const busy = s.reversal && !["COMMITTED", "ABORTED", "NEEDS_ATTENTION"].includes(s.reversal.state);
+  $("run").innerHTML = run ? `<table><thead><tr><th>#</th><th>Call</th><th>What changed (from the tool server)</th><th>Undo</th><th></th></tr></thead><tbody>${run.entries.map((e) => `
+      <tr><td>${e.seq}</td><td><b>${esc(e.tool)}</b><br><span class="muted">${esc(short(e.participant))}</span></td><td>${esc(e.summary)}</td>
+      <td><span class="tag ${e.undo}">${e.undo === "compensate" ? `until ${when(e.undoBy)}` : e.undo === "none" ? "not reversible" : e.undo}</span> ${outcomeTag(e.outcome)}</td>
+      <td>${e.seq > 1 || e.undo === "compensate" ? `<button class="undo" ${!s.agentDone || busy ? "disabled" : ""} onclick="post('/undo', { from: ${e.seq} })">Undo from here</button>` : ""}</td></tr>`).join("")}</tbody></table>
+      ${s.agentDone ? "" : '<p class="muted">The agent is working…</p>'}` : '<p class="muted">The agent is starting…</p>';
+
+  const p = s.plan;
+  $("plan").innerHTML = s.nothing ? `<div class="card"><h2>Nothing to reverse</h2><ul class="plain">${s.nothing.notReversible.map((n) => `<li>${esc(n.summary)}: ${esc(n.reason)}</li>`).join("")}</ul></div>` : p ? `<div class="card">
+      <h2><span>Reversal ${esc(p.txnId)}</span><span class="state ${s.reversal?.state}">${esc(s.reversal?.state ?? "")}</span></h2>
+      <div class="muted">Asked by ${esc(short(p.requestedBy))}. Approval from ${esc(short(p.approvals[0].address))}: whoever asks never approves.</div>
+      <p style="margin:10px 0 0"><b>Will be undone</b>, latest first:</p>
+      <ol class="steps">${p.branches.map((b) => `<li>${esc(b.effect)} ${b.sideEffects ? `<span class="muted">(${esc(b.sideEffects.join("; "))})</span>` : ""} ${outcomeTag(s.reversal?.outcomes?.[b.operation.undo])}</li>`).join("")}</ol>
+      ${p.notReversible?.length ? `<p style="margin:0"><b>Will remain</b>:</p><ul class="plain">${p.notReversible.map((n) => `<li>${esc(n.summary)}: ${esc(n.reason)}</li>`).join("")}</ul>` : ""}
+      ${s.reversal?.failed?.length ? `<p style="margin:0"><b>Refused</b>:</p><ul class="plain">${s.reversal.failed.map((f) => `<li>${esc(f.entryId)}: <b>${esc(f.code)}</b>. ${esc(f.message)}. Nothing was overwritten.</li>`).join("")}</ul>` : ""}
+      ${s.reversal?.error ? `<p class="edited">${esc(s.reversal.error)}</p>` : ""}
+      ${s.reversal?.verified !== undefined ? `<p class="muted">Reversal Record signed, and verified offline: ${s.reversal.verified ? "yes" : "no"}</p>` : ""}
+    </div>` : "";
+
+  $("asks").innerHTML = s.asks.map((a) => {
+    const r = a.summary.reversal;
+    return `<div class="card">
+      <h2><span>Approve this undo?</span><span class="who">${esc(a.to.name)}</span></h2>
+      <div class="muted">${esc(short(r.requestedBy))} asks to undo part of run ${esc(r.reversalOf)}.</div>
+      <p style="margin:10px 0 0"><b>Undo</b>:</p>
+      <ol class="steps">${r.branches.map((b) => `<li>${esc(b.effect)}${b.sideEffects ? `<br><span class="muted">Side effect: ${esc(b.sideEffects.join("; "))}</span>` : ""}${b.force ? '<br><span class="edited">Overwrites a newer change</span>' : ""}</li>`).join("")}</ol>
+      ${r.notReversible.length ? `<p style="margin:0"><b>Can't be undone, and will remain</b>:</p><ul class="plain">${r.notReversible.map((n) => `<li>${esc(n.summary)}: ${esc(n.reason)}</li>`).join("")}</ul>` : ""}
+      ${r.unseenMemory.length ? `<p class="muted">These agents may still hold the old values, where the Recorder can't see: ${r.unseenMemory.map((m) => esc(short(m.agent))).join(", ")}</p>` : ""}
+      ${a.agentProvidedText ? `<div class="agent"><small>Written by the requester, not verified</small>${esc(a.agentProvidedText)}</div>` : ""}
+      <div class="digest">You are signing plan ${esc(a.planDigest)}</div>
+      <div class="actions"><button class="approve big" onclick="post('/decide', { askId: '${a.askId}', decision: 'approve' })">Approve</button><button class="reject big" onclick="post('/decide', { askId: '${a.askId}', decision: 'reject' })">Reject</button></div>
+    </div>`;
+  }).join("");
+
+  $("log").innerHTML = s.events.slice().reverse().map((e) => `<li><time>${new Date(e.at).toLocaleTimeString()}</time><span>${esc(e.text)}</span></li>`).join("");
+}
+
+async function refresh() {
+  try { render(await (await fetch("/state")).json()); } catch { /* server stopped */ }
+}
+refresh();
+setInterval(refresh, 800);
+</script>
+</body>
+</html>
