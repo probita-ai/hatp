@@ -192,6 +192,27 @@ export type ReverseResult =
   | { state: "NOTHING_TO_REVERSE"; notReversible: NonNullable<ReversalPlan["notReversible"]>; unresolved: NonNullable<ReversalPlan["unresolved"]> }
   | { state: TxnState; reversalId: string; plan: ReversalPlan; planDigest: string; outcomes: Record<string, ReversalOutcome>; record: ReversalRecord };
 
+/** `hatp/journal/reverse` (J§10.2): a reversal that has started, or why there is nothing to reverse. */
+export type ReversalStarted =
+  | Extract<ReverseResult, { state: "NOTHING_TO_REVERSE" }>
+  | { state: "PREPARING"; reversalId: string; plan: ReversalPlan; planDigest: string };
+
+/**
+ * A reversal as it stands (`hatp/txn/status` with `txnId` = `reversalId`, J§10.2): `PREPARING` while approvers
+ * decide, `COMMITTING` while compensating, then `COMMITTED`, `ABORTED` or `NEEDS_ATTENTION` with the signed record.
+ * `error` says why a reversal stopped without a record (the gateway failed, or the log did).
+ */
+export interface ReversalStatus {
+  reversalId: string;
+  runId: string;
+  state: TxnState;
+  plan: ReversalPlan;
+  planDigest: string;
+  outcomes?: Record<string, ReversalOutcome>;
+  record?: ReversalRecord;
+  error?: string;
+}
+
 export type DependencySource = "declared" | "host" | "confirmed" | "inferred" | "default";
 export interface DependencyLink {
   entryId: string;
@@ -427,7 +448,9 @@ export type RecorderLogItem =
   | { kind: "intent"; intent: CallIntent }
   | { kind: "item"; runId: string; item: JournalEntry | RunEvent }
   | { kind: "closed"; runId: string; at: string }
-  | { kind: "reversal"; runId: string; progress: ReversalProgress };
+  | { kind: "reversal"; runId: string; progress: ReversalProgress }
+  /** A reversal's signed record, kept so a restarted Recorder can still report it (J§10.2). */
+  | { kind: "reversal-ended"; runId: string; reversalId: string; record: ReversalRecord; outcomes: Record<string, ReversalOutcome> };
 
 /**
  * Durable Recorder log. Each item MUST be stored before the Recorder acts on it: an intent before the call is
@@ -560,6 +583,22 @@ interface RunState {
   broken?: string;
 }
 
+/** A reversal this Recorder planned, as `reversal(id)` reports it. */
+type Tracked = Omit<ReversalStatus, "reversalId"> & { decided?: boolean; done?: Promise<ReverseResult> };
+
+/** A Reversal Plan built and not yet decided. */
+interface Planned {
+  run: RunState;
+  req: ReverseRequest;
+  plan: ReversalPlan;
+  planDigest: string;
+  reversalId: string;
+  decideBy: number;
+  required: boolean;
+  receipts: Receipt[];
+  tracked: Tracked;
+}
+
 type Forwarded =
   | { kind: "answered"; result: unknown; journal?: JournalResult }
   | { kind: "refused"; error: HatpError }
@@ -598,6 +637,8 @@ export function createRecorder(opts: RecorderOptions) {
   const unversioned = new Set<string>(); // operations that returned a compensate entry without effect.version
   // Operations whose undo has worked: declared by the policy, or reversed through this Recorder (J§7).
   const exercised = new Set<string>(policy?.exercisedUndo ?? []);
+  const reversals = new Map<string, Tracked>(); // every reversal planned here, or recovered from the log
+  const reversing = new Map<string, string>(); // runId/entryId → the unfinished reversal that holds it
   const noteReversed = (run: { entries: JournalEntry[] }, outcomes: Record<string, string>) => {
     for (const [id, o] of Object.entries(outcomes)) {
       const e = o === "reversed" ? run.entries.find((x) => x.entryId === id) : undefined;
@@ -966,11 +1007,15 @@ export function createRecorder(opts: RecorderOptions) {
     events.push(e);
   };
 
-  async function reverse(run: RunState, req: ReverseRequest): Promise<ReverseResult> {
+  /** 1–6: the reversal set, checks and the Reversal Plan (J§8.2–8.4). Nothing is asked or compensated yet. */
+  async function planReversal(run: RunState, req: ReverseRequest): Promise<Extract<ReverseResult, { state: "NOTHING_TO_REVERSE" }> | Planned> {
     const policy = opts.reversal;
     if (!policy) throw new HatpError("NOT_SUPPORTED", "this Recorder was built without reversal");
     await run.queue; // calls still being recorded are part of the run
     usable(run);
+    if (typeof req?.requestedBy !== "string" || !req.requestedBy) throw new HatpError("PLAN_INVALID", "requestedBy required: whoever asks for a reversal never approves it");
+    if (!req.scope || typeof req.scope !== "object") throw new HatpError("PLAN_INVALID", "scope required: { from: seq } or { entries: [...] }");
+    if ("from" in req.scope ? !Number.isInteger(req.scope.from) : !Array.isArray(req.scope.entries)) throw new HatpError("PLAN_INVALID", "scope is { from: seq } or { entries: [...] }");
     const { runId } = run.header;
     const entries = viewed(run);
     const byId = new Map(entries.map((e) => [e.entryId, e]));
@@ -995,6 +1040,7 @@ export function createRecorder(opts: RecorderOptions) {
       if (e.intake) { unresolved.push({ entryId: e.entryId, problems: e.intake.problems, summary }); held.add(e.entryId); }
       else if (e.outcome === "in-doubt") notReversible.push({ entryId: e.entryId, reason: "in doubt: the call got no answer, so whether it took effect is unknown", summary });
       else if (run.reversed.has(e.entryId)) notReversible.push({ entryId: e.entryId, reason: "already reversed", summary });
+      else if (reversing.has(`${runId}/${e.entryId}`)) notReversible.push({ entryId: e.entryId, reason: `already in reversal ${reversing.get(`${runId}/${e.entryId}`)}, which hasn't ended`, summary });
       else if (blockedBy) { notReversible.push({ entryId: e.entryId, reason: `depends on unresolved ${blockedBy.entryId}`, summary }); held.add(e.entryId); }
       else if (e.undo?.kind === "unknown") notReversible.push({ entryId: e.entryId, reason: "unknown: the server does not journal this call", summary });
       else if (e.undo?.kind !== "compensate") notReversible.push({ entryId: e.entryId, reason: opts.servers(e.participant)?.undo?.[e.tool]?.reason ?? "declared irreversible", summary });
@@ -1002,93 +1048,125 @@ export function createRecorder(opts: RecorderOptions) {
       else candidates.push(e);
     }
 
-    // 4. Check each candidate (J§8.3), without changing anything. Conflicts and unversioned entries need `force`.
-    const forced = new Set(req.force ?? []);
-    const receipts: Receipt[] = [];
-    const branches: ReversalBranch[] = [];
-    for (const e of [...candidates].reverse()) {
-      const server = opts.servers(e.participant);
-      const summary = e.effect!.summary;
-      const version = e.effect?.version;
-      let force = false;
-      let sideEffects = opts.servers(e.participant)?.undo?.[e.tool]?.sideEffects;
-      let cost = opts.servers(e.participant)?.undo?.[e.tool]?.cost;
-      if (!server?.compensate) { notReversible.push({ entryId: e.entryId, reason: "the server can't compensate", summary }); continue; }
-      if (server.check) {
-        let c: JournalCheckResult;
-        try {
-          c = await server.check({ runId, entryId: e.entryId, compensationToken: e.compensationToken!, ifVersion: version });
-        } catch (err) {
-          notReversible.push({ entryId: e.entryId, reason: `check failed: ${message(err)}`, summary });
-          continue;
-        }
-        receipts.push(c.receipt as unknown as Receipt);
-        if (c.sideEffects) sideEffects = c.sideEffects;
-        if (c.cost) cost = c.cost;
-        if (c.conflict) {
-          if (!forced.has(e.entryId)) { notReversible.push({ entryId: e.entryId, reason: `conflict: ${c.conflict.summary}`, summary }); continue; }
-          force = true;
-        } else if (!c.undoable) { notReversible.push({ entryId: e.entryId, reason: c.remedy ? `not undoable; remedy: ${c.remedy}` : "not undoable", summary }); continue; }
-      }
-      if (!version) {
-        if (!forced.has(e.entryId)) { notReversible.push({ entryId: e.entryId, reason: "unversioned: newer changes could not be detected", summary }); continue; }
-        force = true;
-      }
-      branches.push({
-        branchId: `undo-${e.entryId}`, participant: e.participant, tier: "compensate",
-        operation: force ? { undo: e.entryId, force: true } : { undo: e.entryId, ifVersion: version },
-        effect: `Undo: ${summary}`, sideEffects: sideEffects?.length ? sideEffects : undefined, cost: cost ?? undefined, via: e.undo?.via,
-      });
-    }
-    const order = (id: string) => byId.get(id)!.seq;
-    notReversible.sort((a, b) => order(a.entryId) - order(b.entryId));
-    if (!branches.length) return { state: "NOTHING_TO_REVERSE", notReversible, unresolved };
-
-    // 5. Readers since (J§8.2, step 4): calls in other runs that used a value this reversal changes. Nothing is undone there.
-    const readSince: NonNullable<ReversalPlan["readSince"]> = [];
-    for (const b of branches) {
-      const target = byId.get(b.operation.undo)!;
-      const resource = target.effect?.resource;
-      if (!resource) continue;
-      for (const other of runs.values()) {
-        if (other === run) continue;
-        for (const e of viewed(other)) {
-          if (Date.parse(e.recordedAt) < Date.parse(target.recordedAt)) continue;
-          const source = e.effect?.uses?.includes(resource) ? "declared" : JSON.stringify(e.arguments ?? {}).includes(JSON.stringify(resource)) ? "inferred" : undefined;
-          if (source) readSince.push({ runId: other.header.runId, entryId: e.entryId, agent: e.agent, source, summary: e.effect?.summary });
-        }
-      }
-    }
-
-    // Agents active since the earliest change, this run's included: what they remember outside the Recorder can't be listed.
-    const since = Math.min(...branches.map((b) => Date.parse(byId.get(b.operation.undo)!.recordedAt)));
-    const agents = new Set<string>([run.header.agent]);
-    for (const other of runs.values()) if (other !== run && viewed(other).some((e) => Date.parse(e.recordedAt) >= since)) agents.add(other.header.agent);
-    const unseenMemory = [...agents].flatMap((agent) => {
-      const memory = opts.memory?.(agent) ?? "unknown";
-      return memory === "recorded" ? [] : [{ agent, memory }];
-    });
-
-    // 6. The Reversal Plan (J§8.4). Whoever asks never approves: they are its onBehalfOf.
+    // Claimed now, before any check is awaited, and held until the reversal ends: a second request, even one made
+    // at the same moment, can't plan or compensate the same entries alongside this one. Released if not kept.
     const reversalId = `rev_${newTxnId().slice(4)}`;
-    const decideBy = now() + (policy.decideSeconds ?? 3600) * 1000;
-    const plan: ReversalPlan = {
-      hatp: "0.3", txnId: reversalId, reversalOf: runId, initiator: opts.id,
-      onBehalfOf: isHuman(req.requestedBy) ? req.requestedBy : undefined, requestedBy: req.requestedBy, purpose: req.reason,
-      deadline: iso(decideBy + 15 * 60_000), branches,
-      notReversible: notReversible.length ? notReversible : undefined, unresolved: unresolved.length ? unresolved : undefined, readSince: readSince.length ? readSince : undefined,
-      unseenMemory: unseenMemory.length ? unseenMemory : undefined,
-      approvals: [{ groupId: "undo", address: policy.approver, quorum: { required: 1 }, requirement: policy.requirement ?? { action: "approve.undo" }, decideBy: iso(decideBy) }],
-    };
-    const planDigest = hashObject(plan);
+    const claimed = candidates.map((e) => `${runId}/${e.entryId}`);
+    for (const k of claimed) reversing.set(k, reversalId);
+    let kept = new Set<string>();
+    try {
+      // 4. Check each candidate (J§8.3), without changing anything. Conflicts and unversioned entries need `force`.
+      const forced = new Set(req.force ?? []);
+      const receipts: Receipt[] = [];
+      const branches: ReversalBranch[] = [];
+      for (const e of [...candidates].reverse()) {
+        const server = opts.servers(e.participant);
+        const summary = e.effect!.summary;
+        const version = e.effect?.version;
+        let force = false;
+        let sideEffects = opts.servers(e.participant)?.undo?.[e.tool]?.sideEffects;
+        let cost = opts.servers(e.participant)?.undo?.[e.tool]?.cost;
+        if (!server?.compensate) { notReversible.push({ entryId: e.entryId, reason: "the server can't compensate", summary }); continue; }
+        if (server.check) {
+          let c: JournalCheckResult;
+          try {
+            c = await server.check({ runId, entryId: e.entryId, compensationToken: e.compensationToken!, ifVersion: version });
+          } catch (err) {
+            notReversible.push({ entryId: e.entryId, reason: `check failed: ${message(err)}`, summary });
+            continue;
+          }
+          receipts.push(c.receipt as unknown as Receipt);
+          if (c.sideEffects) sideEffects = c.sideEffects;
+          if (c.cost) cost = c.cost;
+          if (c.conflict) {
+            if (!forced.has(e.entryId)) { notReversible.push({ entryId: e.entryId, reason: `conflict: ${c.conflict.summary}`, summary }); continue; }
+            force = true;
+          } else if (!c.undoable) { notReversible.push({ entryId: e.entryId, reason: c.remedy ? `not undoable; remedy: ${c.remedy}` : "not undoable", summary }); continue; }
+        }
+        if (!version) {
+          if (!forced.has(e.entryId)) { notReversible.push({ entryId: e.entryId, reason: "unversioned: newer changes could not be detected", summary }); continue; }
+          force = true;
+        }
+        branches.push({
+          branchId: `undo-${e.entryId}`, participant: e.participant, tier: "compensate",
+          operation: force ? { undo: e.entryId, force: true } : { undo: e.entryId, ifVersion: version },
+          effect: `Undo: ${summary}`, sideEffects: sideEffects?.length ? sideEffects : undefined, cost: cost ?? undefined, via: e.undo?.via,
+        });
+      }
+      const order = (id: string) => byId.get(id)!.seq;
+      notReversible.sort((a, b) => order(a.entryId) - order(b.entryId));
+      if (!branches.length) return { state: "NOTHING_TO_REVERSE", notReversible, unresolved };
 
+      // 5. Readers since (J§8.2, step 4): calls in other runs that used a value this reversal changes. Nothing is undone there.
+      const readSince: NonNullable<ReversalPlan["readSince"]> = [];
+      for (const b of branches) {
+        const target = byId.get(b.operation.undo)!;
+        const resource = target.effect?.resource;
+        if (!resource) continue;
+        for (const other of runs.values()) {
+          if (other === run) continue;
+          for (const e of viewed(other)) {
+            if (Date.parse(e.recordedAt) < Date.parse(target.recordedAt)) continue;
+            const source = e.effect?.uses?.includes(resource) ? "declared" : JSON.stringify(e.arguments ?? {}).includes(JSON.stringify(resource)) ? "inferred" : undefined;
+            if (source) readSince.push({ runId: other.header.runId, entryId: e.entryId, agent: e.agent, source, summary: e.effect?.summary });
+          }
+        }
+      }
+
+      // Agents active since the earliest change, this run's included: what they remember outside the Recorder can't be listed.
+      const since = Math.min(...branches.map((b) => Date.parse(byId.get(b.operation.undo)!.recordedAt)));
+      const agents = new Set<string>([run.header.agent]);
+      for (const other of runs.values()) if (other !== run && viewed(other).some((e) => Date.parse(e.recordedAt) >= since)) agents.add(other.header.agent);
+      const unseenMemory = [...agents].flatMap((agent) => {
+        const memory = opts.memory?.(agent) ?? "unknown";
+        return memory === "recorded" ? [] : [{ agent, memory }];
+      });
+
+      // 6. The Reversal Plan (J§8.4). Whoever asks never approves: they are its onBehalfOf.
+      const decideBy = now() + (policy.decideSeconds ?? 3600) * 1000;
+      const plan: ReversalPlan = {
+        hatp: "0.3", txnId: reversalId, reversalOf: runId, initiator: opts.id,
+        onBehalfOf: isHuman(req.requestedBy) ? req.requestedBy : undefined, requestedBy: req.requestedBy, purpose: req.reason,
+        deadline: iso(decideBy + 15 * 60_000), branches,
+        notReversible: notReversible.length ? notReversible : undefined, unresolved: unresolved.length ? unresolved : undefined, readSince: readSince.length ? readSince : undefined,
+        unseenMemory: unseenMemory.length ? unseenMemory : undefined,
+        approvals: [{ groupId: "undo", address: policy.approver, quorum: { required: 1 }, requirement: policy.requirement ?? { action: "approve.undo" }, decideBy: iso(decideBy) }],
+      };
+      const planDigest = hashObject(plan);
+      const required = branches.some((b) => b.sideEffects?.length || b.cost || b.operation.force || b.via === "ui") || notReversible.length > 0 || unresolved.length > 0 || req.requestedBy !== run.header.onBehalfOf;
+      kept = new Set(branches.map((b) => `${runId}/${b.operation.undo}`));
+      const tracked: Tracked = { runId, plan, planDigest, state: "PREPARING" };
+      reversals.set(reversalId, tracked);
+      return { run, req, plan, planDigest, reversalId, decideBy, required, receipts, tracked };
+    } finally {
+      for (const k of claimed) if (!kept.has(k)) reversing.delete(k);
+    }
+  }
+
+  /** 7–9: approval, then compensation (J§8.4–8.5). Releases the plan's entries however it ends. */
+  async function decideReversal(pl: Planned): Promise<ReverseResult> {
+    try {
+      return await approveAndFinish(pl);
+    } catch (e) {
+      // Before the decision was logged nothing was compensated; after it, some may have been.
+      pl.tracked.state = pl.tracked.decided ? "NEEDS_ATTENTION" : "ABORTED";
+      pl.tracked.error = message(e);
+      throw e;
+    } finally {
+      for (const b of pl.plan.branches) reversing.delete(`${pl.run.header.runId}/${b.operation.undo}`);
+    }
+  }
+
+  async function approveAndFinish(pl: Planned): Promise<ReverseResult> {
+    const policy = opts.reversal!;
+    const { run, req, plan, planDigest, reversalId, decideBy, required, receipts } = pl;
+    const { runId } = run.header;
     const events: TxnEvent[] = [];
     const emit = emitTo(events);
     emit("begin", { planDigest, plan, reversalOf: runId, requestedBy: req.requestedBy });
     const approvals: Approval[] = [];
 
     // 7. Approval, unless J§8.4 lets the principal's own request stand and the policy allows it.
-    const required = branches.some((b) => b.sideEffects?.length || b.cost || b.operation.force || b.via === "ui") || notReversible.length > 0 || unresolved.length > 0 || req.requestedBy !== run.header.onBehalfOf;
     let approved: boolean;
     if (!required && policy.selfApprove) {
       emit("approved-by-request", { by: req.requestedBy });
@@ -1112,6 +1190,8 @@ export function createRecorder(opts: RecorderOptions) {
     const progress: ReversalProgress = { reversalId, plan, planDigest, approved, approvals, receipts, decision, events };
     // Durable before the first compensation (J§8.5): a restarted Recorder finishes what was approved.
     log({ kind: "reversal", runId, progress });
+    pl.tracked.decided = true;
+    pl.tracked.state = approved ? "COMMITTING" : "ABORTED";
     return finishReversal(run, progress);
   }
 
@@ -1172,9 +1252,13 @@ export function createRecorder(opts: RecorderOptions) {
     emit("end", { state, outcomes });
     const record = signObject<ReversalRecord>({ type: "hatp.record", plan, planDigest, state, branches: branchState, approvals: p.approvals, receipts: p.receipts, decision: p.decision, events: p.events, issuer: opts.id }, opts.signer);
 
+    // Kept in the log so a restarted Recorder can still answer for it (hatp/txn/status, J§10.2).
+    log({ kind: "reversal-ended", runId, reversalId, record, outcomes });
     // The run's chain gets a reference to the record and each entry's outcome. Nothing in the run is edited.
     append(run, { type: "reversal" as const, reversalId, recordDigest: hashObject(record), outcomes, at: iso(), prevHash: run.last });
-    return { state, reversalId, plan, planDigest, outcomes, record };
+    const result: ReverseResult = { state, reversalId, plan, planDigest, outcomes, record };
+    reversals.set(reversalId, { runId, plan, planDigest, state, decided: true, outcomes, record });
+    return result;
   }
 
   function signed(run: RunState): RunRecord {
@@ -1194,6 +1278,7 @@ export function createRecorder(opts: RecorderOptions) {
     const run = newRun(head.header);
     const intents = new Map<string, CallIntent>();
     const progress = new Map<string, ReversalProgress>();
+    const ended = new Map<string, Extract<RecorderLogItem, { kind: "reversal-ended" }>>();
     for (const l of lines) {
       if (l.kind === "intent") {
         if (intents.has(l.intent.entryId)) throw new Error(`two intents for ${l.intent.entryId}`);
@@ -1201,6 +1286,7 @@ export function createRecorder(opts: RecorderOptions) {
         count(run, l.intent);
       } else if (l.kind === "closed") run.closedAt = l.at;
       else if (l.kind === "reversal") progress.set(l.progress.reversalId, l.progress);
+      else if (l.kind === "reversal-ended") ended.set(l.reversalId, l);
       else if (l.kind === "item") {
         const it = l.item;
         if (it.prevHash !== run.last) throw new Error(`the hash chain breaks at ${(it as JournalEntry).entryId ?? it.type}`);
@@ -1226,7 +1312,7 @@ export function createRecorder(opts: RecorderOptions) {
     const pending = [...intents.values()].filter((i) => !run.entries.some((e) => e.entryId === i.entryId));
     if (pending.length > 1 || (pending[0] && pending[0].seq !== run.entries.length + 1)) throw new Error("its logged calls don't follow its entries");
     if (pending[0] && run.closedAt) throw new Error("it was closed with a call still in flight");
-    return { run, intents, progress };
+    return { run, intents, progress, ended };
   }
 
   /** Runs work after everything already queued on the run, so `seq` and the chain keep their order. */
@@ -1321,8 +1407,39 @@ export function createRecorder(opts: RecorderOptions) {
      * Plan, has it approved through the Human Gateway, compensates latest first, and returns the signed
      * Reversal Record. `verifyRecord` checks that record offline.
      */
-    reverse(runId: string, req: ReverseRequest): Promise<ReverseResult> {
-      return reverse(runOf(runId), req);
+    async reverse(runId: string, req: ReverseRequest): Promise<ReverseResult> {
+      const planned = await planReversal(runOf(runId), req);
+      return "tracked" in planned ? decideReversal(planned) : planned;
+    },
+
+    /**
+     * Starts a reversal and returns its Reversal Plan at once (`hatp/journal/reverse`, J§10.2). Approval and
+     * compensation go on in the background: follow them with `reversal(reversalId)`, or wait with `reversalDone`.
+     */
+    async startReversal(runId: string, req: ReverseRequest): Promise<ReversalStarted> {
+      const planned = await planReversal(runOf(runId), req);
+      if (!("tracked" in planned)) return planned;
+      const done = decideReversal(planned);
+      done.catch(() => {}); // reported through reversal(id).error
+      planned.tracked.done = done;
+      return { state: "PREPARING", reversalId: planned.reversalId, plan: planned.plan, planDigest: planned.planDigest };
+    },
+
+    /** Where a reversal stands (`hatp/txn/status`, J§10.2). Throws TXN_UNKNOWN for a reversal this Recorder doesn't know. */
+    reversal(reversalId: string): ReversalStatus {
+      const t = reversals.get(reversalId);
+      if (!t) throw new HatpError("TXN_UNKNOWN", `no reversal ${reversalId}`);
+      const { decided: _d, done: _p, ...status } = t;
+      return { reversalId, ...structuredClone(status) };
+    },
+
+    /** Resolves when a reversal started with `startReversal` has ended, with where it stands then. */
+    async reversalDone(reversalId: string): Promise<ReversalStatus> {
+      const t = reversals.get(reversalId);
+      if (!t) throw new HatpError("TXN_UNKNOWN", `no reversal ${reversalId}`);
+      await t.done?.catch(() => {});
+      const { decided: _d, done: _p, ...status } = reversals.get(reversalId)!;
+      return { reversalId, ...structuredClone(status) };
     },
 
     /**
@@ -1340,16 +1457,22 @@ export function createRecorder(opts: RecorderOptions) {
       const work: Promise<void>[] = [];
       for (const [runId, lines] of groups) {
         // Each run is rebuilt on its own and refused on its own: one bad run doesn't cost the others.
-        let rebuilt: { run: RunState; intents: Map<string, CallIntent>; progress: Map<string, ReversalProgress> };
+        let rebuilt: ReturnType<typeof rebuild>;
         try {
           rebuilt = rebuild(runId, lines);
         } catch (e) {
           out.refused.push({ runId, problem: message(e) });
           continue;
         }
-        const { run, intents, progress } = rebuilt;
+        const { run, intents, progress, ended } = rebuilt;
         runs.set(runId, run);
         out.runs.push(runId);
+        for (const p of progress.values()) {
+          const e = ended.get(p.reversalId);
+          reversals.set(p.reversalId, e
+            ? { runId, plan: p.plan, planDigest: p.planDigest, state: e.record.state, decided: true, outcomes: e.outcomes, record: e.record }
+            : { runId, plan: p.plan, planDigest: p.planDigest, state: p.approved ? "COMMITTING" : "ABORTED", decided: true });
+        }
         for (const e of run.entries) {
           const v = view(run, e);
           if (v.outcome === "in-doubt" && intents.has(e.entryId)) run.intents.set(e.entryId, intents.get(e.entryId)!);
@@ -1372,7 +1495,12 @@ export function createRecorder(opts: RecorderOptions) {
           for (const p of progress.values()) {
             if (done.has(p.reversalId)) continue;
             emitTo(p.events)("recovered", { by: opts.id });
-            out.reversals.push(await finishReversal(run, p));
+            try {
+              out.reversals.push(await finishReversal(run, p));
+            } catch (e) {
+              reversals.set(p.reversalId, { runId, plan: p.plan, planDigest: p.planDigest, state: "NEEDS_ATTENTION", decided: true, error: message(e) });
+              throw e;
+            }
           }
         }));
       }

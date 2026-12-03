@@ -7,7 +7,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { callDigest, executeReceipt, HatpError, HUMAN_GATEWAY_EXTENSION, signObject } from "hatp-protocol";
-import type { Effect, JournalCheckResult, JournalReceipt, JournalResult, JournalServer, Jwk, KeyRing, Money, Receipt, RunRecord, Signer, UndoDeclaration } from "hatp-protocol";
+import type { Effect, JournalCheckResult, JournalReceipt, JournalResult, JournalServer, Jwk, KeyRing, Money, Receipt, ReversalStarted, ReversalStatus, ReverseRequest, RunRecord, Signer, UndoDeclaration } from "hatp-protocol";
 import { undoProblem } from "hatp-protocol";
 import { z } from "zod";
 import type { HatpCapability } from "./index.ts";
@@ -19,6 +19,8 @@ export const JOURNAL_META = "hatp/journal";
 const CHECK = "hatp/journal/check";
 const COMPENSATE = "hatp/txn/compensate";
 const GET = "hatp/journal/get";
+const REVERSE = "hatp/journal/reverse";
+const STATUS = "hatp/txn/status";
 
 const fail = (code: HatpError["code"], message: string, data: Record<string, unknown> = {}) => toMcpError(new HatpError(code, message), data);
 
@@ -532,10 +534,28 @@ export interface ServeJournalRunsOptions {
    * a refusal answers `RUN_UNKNOWN`, the same as a run that doesn't exist.
    */
   authorize(run: RunRecord, extra: Extra): boolean;
+  /**
+   * Serve `hatp/journal/reverse` and reversal progress through `hatp/txn/status` (J§10.2). `authorize` decides
+   * whether this session may ask for this reversal, after the run's own `authorize` let it see the run. Check that
+   * `req.requestedBy` is who the session authenticated as: whoever asks never approves (J§8.4), so a false
+   * `requestedBy` would let someone approve their own reversal.
+   */
+  reverse?: { authorize(run: RunRecord, req: ReverseRequest, extra: Extra): boolean };
 }
 
-/** Serves `hatp/journal/get` from a Recorder, and advertises the `recorder` role. */
-export function serveJournalRuns(server: Server | McpServer, recorder: { get(runId: string): RunRecord }, opts: ServeJournalRunsOptions): void {
+/** What `serveJournalRuns` needs from a Recorder (`createRecorder` returns one). */
+export interface ServedRecorder {
+  get(runId: string): RunRecord;
+  startReversal?(runId: string, req: ReverseRequest): Promise<ReversalStarted>;
+  reversal?(reversalId: string): ReversalStatus;
+}
+
+/**
+ * Serves `hatp/journal/get` from a Recorder, and advertises the `recorder` role. With `reverse`, also serves
+ * `hatp/journal/reverse` and answers `hatp/txn/status` for its reversals. Call it after `serveHatp` on a server that
+ * has both: any other `hatp/txn/status` is passed to the handler that was there before.
+ */
+export function serveJournalRuns(server: Server | McpServer, recorder: ServedRecorder, opts: ServeJournalRunsOptions): void {
   const s = lowLevel(server);
   const foreign = opts.keys.find((k) => !k.kid.startsWith(`${opts.recorderId}#`));
   if (foreign) throw new Error(`hatp-mcp: key ${foreign.kid} is outside ${opts.recorderId}'s namespace`);
@@ -551,14 +571,90 @@ export function serveJournalRuns(server: Server | McpServer, recorder: { get(run
     if (!run || !opts.authorize(run, extra)) throw fail("RUN_UNKNOWN", `no run ${String(runId)}, or you may not see it`);
     return { ...run };
   });
+  if (!opts.reverse) return;
+  const { startReversal, reversal } = recorder;
+  if (!startReversal || !reversal) throw new Error("hatp-mcp: serving hatp/journal/reverse needs a Recorder with startReversal and reversal");
+  const reverseAuth = opts.reverse.authorize;
+  /** The run, if this session may see it; otherwise undefined, answered the same as a run that doesn't exist. */
+  const visible = (runId: unknown, extra: Extra): RunRecord | undefined => {
+    let run: RunRecord | undefined;
+    try {
+      run = typeof runId === "string" ? recorder.get(runId) : undefined;
+    } catch {
+      run = undefined;
+    }
+    return run && opts.authorize(run, extra) ? run : undefined;
+  };
+  const answer = async (work: () => Promise<object> | object) => {
+    try {
+      return { ...(await work()) };
+    } catch (e) {
+      if (e instanceof HatpError) throw toMcpError(e);
+      throw e;
+    }
+  };
+  s.setRequestHandler(z.object({ method: z.literal(REVERSE), params: z.record(z.string(), z.unknown()) }), async ({ params }, extra) => answer(async () => {
+    const { _meta, runId, ...rest } = params;
+    const run = visible(runId, extra);
+    if (!run) throw new HatpError("RUN_UNKNOWN", `no run ${String(runId)}, or you may not see it`);
+    const req = rest as unknown as ReverseRequest;
+    if (!reverseAuth(run, req, extra)) throw new HatpError("AUTHORITY_INSUFFICIENT", `this session may not ask to reverse ${run.runId} as ${String(req.requestedBy)}`);
+    return startReversal.call(recorder, run.runId, req);
+  }));
+  const before = handlers(s).get(STATUS);
+  s.setRequestHandler(z.object({ method: z.literal(STATUS), params: z.record(z.string(), z.unknown()) }), async (request, extra) => {
+    const txnId = request.params.txnId;
+    let status: ReversalStatus | undefined;
+    try {
+      status = typeof txnId === "string" ? reversal.call(recorder, txnId) : undefined;
+    } catch {
+      status = undefined;
+    }
+    if (!status && before) return before(request, extra) as never;
+    // A reversal of a run this session can't see is answered as unknown, like the run itself.
+    if (!status || !visible(status.runId, extra)) throw fail("TXN_UNKNOWN", `no reversal ${String(txnId)}, or you may not see it`);
+    return { txnId, ...status };
+  });
 }
 
-/** A Recorder reached over MCP: its Run Records (`hatp/journal/get`) and the keys to verify them with. */
-export function mcpRecorder(id: string, client: Client, opts: { requestTimeoutMs?: number } = {}): { id: string; keys: Jwk[]; get(runId: string): Promise<RunRecord> } {
+/** A Recorder reached over MCP. */
+export interface McpRecorder {
+  id: string;
+  /** The keys its Run Records and Reversal Records are signed with. */
+  keys: Jwk[];
+  /** `hatp/journal/get` (J§10.1). */
+  get(runId: string): Promise<RunRecord>;
+  /** `hatp/journal/reverse` (J§10.2): the Reversal Plan, at once. Approval and compensation go on at the Recorder. */
+  reverse(runId: string, req: ReverseRequest): Promise<ReversalStarted>;
+  /** `hatp/txn/status` for a reversal: where it stands, and its signed record once it has ended. */
+  reversal(reversalId: string): Promise<ReversalStatus>;
+  /** Polls `reversal` until the reversal has ended, or `timeoutMs` (default 1 hour) passes. */
+  reversalDone(reversalId: string, o?: { pollMs?: number; timeoutMs?: number }): Promise<ReversalStatus>;
+}
+
+const ENDED = new Set(["COMMITTED", "ABORTED", "NEEDS_ATTENTION"]);
+
+/** A Recorder reached over MCP: Run Records, reversals, and the keys to verify them with. */
+export function mcpRecorder(id: string, client: Client, opts: { requestTimeoutMs?: number } = {}): McpRecorder {
   const cap = (client.getServerCapabilities()?.extensions?.[HUMAN_GATEWAY_EXTENSION] as { hatp?: HatpCapability } | undefined)?.hatp;
   if (!cap?.roles?.includes("recorder")) throw new HatpError("NOT_SUPPORTED", `${id} does not advertise the recorder role`);
   const keys = cap.keys ?? [];
   const foreign = keys.find((k) => !k.kid.startsWith(`${id}#`));
   if (foreign) throw new HatpError("INVALID_STATE", `${id} advertises key ${foreign.kid} outside its namespace`);
-  return { id, keys, get: (runId) => request<RunRecord>(client, id, GET, { runId }, opts.requestTimeoutMs) };
+  const reversal = (reversalId: string) => request<ReversalStatus & { txnId?: string }>(client, id, STATUS, { txnId: reversalId }, opts.requestTimeoutMs).then(({ txnId: _t, ...s }) => s);
+  return {
+    id, keys,
+    get: (runId) => request<RunRecord>(client, id, GET, { runId }, opts.requestTimeoutMs),
+    reverse: (runId, req) => request<ReversalStarted>(client, id, REVERSE, { runId, ...req }, opts.requestTimeoutMs),
+    reversal,
+    async reversalDone(reversalId, o = {}) {
+      const until = Date.now() + (o.timeoutMs ?? 3600_000);
+      for (;;) {
+        const s = await reversal(reversalId);
+        if (ENDED.has(s.state) || s.error) return s;
+        if (Date.now() >= until) throw new HatpError("DEADLINE_EXCEEDED", `reversal ${reversalId} is still ${s.state}`);
+        await new Promise((r) => setTimeout(r, o.pollMs ?? 1000));
+      }
+    },
+  };
 }

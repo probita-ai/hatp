@@ -6,7 +6,7 @@ import { test } from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
 import { callDigest, createHumanGateway, createRecorder, createSigner, Directory, executeReceipt, HatpError, KeyRing, signCard, signObject, verifyRecord, verifyRunRecord } from "../src/index.ts";
-import type { RecorderOptions, Ask, HumanChannel, HumanDecision, JournalCheckResult, JournalReceipt, JournalServer, Receipt, ReversalRecord, ReverseResult, Signer, UndoDeclaration } from "../src/index.ts";
+import type { RecorderOptions, Ask, Participant, HumanChannel, HumanDecision, JournalCheckResult, JournalReceipt, JournalServer, Receipt, ReversalRecord, ReverseResult, Signer, UndoDeclaration } from "../src/index.ts";
 
 const schema = JSON.parse(readFileSync(new URL("../../spec/schemas/hatp.schema.json", import.meta.url), "utf8"));
 const ajv = new Ajv2020.default({ allErrors: true, strict: false });
@@ -84,7 +84,7 @@ function server(id: string, undo: Record<string, UndoDeclaration>, o: { check?: 
   return s;
 }
 
-function world(o: { decide?: (human: string) => HumanDecision["decision"] | undefined; selfApprove?: boolean; leadMembers?: string[]; memory?: RecorderOptions["memory"] } = {}) {
+function world(o: { decide?: (human: string) => HumanDecision["decision"] | undefined; decideAfterMs?: number; selfApprove?: boolean; leadMembers?: string[]; memory?: RecorderOptions["memory"]; wrapGateway?: (g: Participant) => Participant } = {}) {
   const crm = server("mcp://crm.acme.com/hatp", { create_contact: { kind: "compensate", windowSeconds: 3600 }, update_deal: { kind: "compensate", windowSeconds: 3600 } });
   const calendar = server("mcp://calendar.acme.com/hatp", { create_event: { kind: "compensate", windowSeconds: 3600, sideEffects: ["Attendees receive a cancellation notice"] } });
   const email = server("mcp://email.acme.com/hatp", { send_email: { kind: "none", reason: "Delivered to external recipients" } });
@@ -101,7 +101,7 @@ function world(o: { decide?: (human: string) => HumanDecision["decision"] | unde
       asks.push(ask);
       signal.addEventListener("abort", () => reject(new Error("withdrawn")), { once: true });
       const d = (o.decide ?? (() => "approve"))(human.id);
-      if (d) setTimeout(() => resolve({ decision: d, method: "test" }), 2);
+      if (d) setTimeout(() => resolve({ decision: d, method: "test" }), o.decideAfterMs ?? 2);
     }),
   };
   const gatewaySigner = createSigner("mcp://gateway.acme.com/hatp");
@@ -110,7 +110,7 @@ function world(o: { decide?: (human: string) => HumanDecision["decision"] | unde
   const keyring = new KeyRing().add(crm.signer.publicJwk, calendar.signer.publicJwk, email.signer.publicJwk, gatewaySigner.publicJwk, signer.publicJwk);
   const recorder = createRecorder({
     id: signer.id, signer, servers: (id) => servers.get(id), keyring, memory: o.memory,
-    reversal: { gateway, approver: lead, decideSeconds: 60, selfApprove: o.selfApprove, retries: 1, retryMs: 5 },
+    reversal: { gateway: o.wrapGateway ? o.wrapGateway(gateway) : gateway, approver: lead, decideSeconds: 60, selfApprove: o.selfApprove, retries: 1, retryMs: 5 },
   });
   return { recorder, crm, calendar, email, gateway, asks, keyring, signer };
 }
@@ -334,4 +334,108 @@ test("reverse refuses scopes that name nothing, and Recorders built without reve
   const bare = createRecorder({ id: w.signer.id, signer: w.signer, servers: () => undefined });
   const r2 = bare.startRun({ agent });
   await assert.rejects(bare.reverse(r2, { scope: { from: 1 }, requestedBy: dana }), (e: unknown) => e instanceof HatpError && e.code === "NOT_SUPPORTED");
+});
+
+// ---------------------------------------------------------------------------------------------
+// #121: a reversal that starts at once and reports its progress (J§10.2)
+
+test("startReversal returns the plan at once; reversal() follows it from PREPARING to a verified record", async () => {
+  const w = world({ decideAfterMs: 150 });
+  const runId = await d881(w);
+  const started = await w.recorder.startReversal(runId, { scope: { from: 2 }, requestedBy: dana, reason: "Wrong deal" });
+  if (started.state !== "PREPARING") assert.fail(`expected PREPARING, got ${started.state}`);
+  assert.deepEqual(started.plan.branches.map((b) => b.operation.undo), ["e3", "e2"]);
+  assert.deepEqual(started.plan.notReversible?.map((n) => n.entryId), ["e4"]);
+  const now = w.recorder.reversal(started.reversalId);
+  assert.equal(now.state, "PREPARING", "the approver hasn't decided yet");
+  assert.equal(now.runId, runId);
+  assert.equal(now.planDigest, started.planDigest);
+  assert.equal(now.record, undefined);
+  fits("ReversalStatus", now);
+
+  const end = await w.recorder.reversalDone(started.reversalId);
+  assert.equal(end.state, "COMMITTED");
+  assert.deepEqual(end.outcomes, { e3: "reversed", e2: "reversed" });
+  fits("ReversalStatus", end);
+  assert.deepEqual(verifyRecord(end.record!, w.keyring), { ok: true, problems: [] });
+  assert.deepEqual(w.recorder.reversal(started.reversalId).outcomes, end.outcomes, "the finished state stays readable");
+  const run = w.recorder.get(runId);
+  assert.deepEqual(run.events.map((e) => e.type), ["reversal"]);
+  assert.deepEqual(verifyRunRecord(run, { recorderKeys: [w.signer.publicJwk], keyring: w.keyring }), { ok: true, problems: [] });
+});
+
+test("two reversals never compensate the same entry: the second leaves out what the first still holds", async () => {
+  const w = world({ decideAfterMs: 100 });
+  const runId = await d881(w);
+  const first = await w.recorder.startReversal(runId, { scope: { entries: ["e3"] }, requestedBy: dana });
+  assert.equal(first.state, "PREPARING");
+  const second = await w.recorder.startReversal(runId, { scope: { from: 2 }, requestedBy: dana });
+  if (second.state !== "PREPARING") assert.fail();
+  assert.deepEqual(second.plan.branches.map((b) => b.operation.undo), ["e2"]);
+  assert.match(second.plan.notReversible!.find((n) => n.entryId === "e3")!.reason, /already in reversal rev_/);
+  await w.recorder.reversalDone((first as { reversalId: string }).reversalId);
+  await w.recorder.reversalDone(second.reversalId);
+  assert.deepEqual(w.calendar.compensated, ["e3"], "compensated once");
+  const third = await w.recorder.startReversal(runId, { scope: { entries: ["e3"] }, requestedBy: dana });
+  assert.equal(third.state, "NOTHING_TO_REVERSE");
+  assert.match((third as { notReversible: { reason: string }[] }).notReversible[0].reason, /already reversed/);
+});
+
+test("two requests at the same moment: the entries go to one of them, even while its checks are still running", async () => {
+  const w = world({ decideAfterMs: 50 });
+  const runId = await d881(w);
+  // Slow checks, so both requests are planning at once.
+  for (const srv of [w.crm, w.calendar]) {
+    const check = srv.check!.bind(srv);
+    srv.check = async (req) => { await new Promise((r) => setTimeout(r, 30)); return check(req); };
+  }
+  const [a, b] = await Promise.all([
+    w.recorder.startReversal(runId, { scope: { from: 2 }, requestedBy: dana }),
+    w.recorder.startReversal(runId, { scope: { from: 2 }, requestedBy: dana }),
+  ]);
+  const plans = [a, b].filter((x) => x.state === "PREPARING") as { reversalId: string; plan: { branches: { operation: { undo: string } }[] } }[];
+  assert.equal(plans.length, 1, "one plan; the other request finds nothing left to reverse");
+  assert.deepEqual(plans[0].plan.branches.map((x) => x.operation.undo), ["e3", "e2"]);
+  const other = [a, b].find((x) => x.state === "NOTHING_TO_REVERSE") as { notReversible: { entryId: string; reason: string }[] };
+  assert.deepEqual(other.notReversible.filter((n) => /already in reversal/.test(n.reason)).map((n) => n.entryId), ["e2", "e3"]);
+  await w.recorder.reversalDone(plans[0].reversalId);
+  assert.deepEqual(w.calendar.compensated, ["e3"]);
+  assert.deepEqual(w.crm.compensated, ["e2"]);
+});
+
+test("a declined reversal ends ABORTED with its record; a gateway that fails ends it ABORTED with the error, and frees its entries", async () => {
+  const w = world({ decide: () => "reject" });
+  const runId = await d881(w);
+  const declined = await w.recorder.startReversal(runId, { scope: { from: 2 }, requestedBy: dana });
+  if (declined.state !== "PREPARING") assert.fail();
+  const end = await w.recorder.reversalDone(declined.reversalId);
+  assert.equal(end.state, "ABORTED");
+  assert.ok(end.record, "a declined reversal still has a signed record");
+  assert.deepEqual(w.calendar.compensated, []);
+
+  let fail = true;
+  const w2 = world({ wrapGateway: (g) => ({ ...g, id: g.id, prepare: (req) => (fail ? Promise.reject(new Error("gateway unreachable")) : g.prepare(req)), status: g.status }) });
+  const run2 = await d881(w2);
+  const broken = await w2.recorder.startReversal(run2, { scope: { from: 2 }, requestedBy: dana });
+  if (broken.state !== "PREPARING") assert.fail();
+  const st = await w2.recorder.reversalDone(broken.reversalId);
+  assert.equal(st.state, "ABORTED", "nothing was decided, so nothing was compensated");
+  assert.match(st.error!, /gateway unreachable/);
+  assert.equal(st.record, undefined);
+  fail = false;
+  const again = await w2.recorder.reverse(run2, { scope: { from: 2 }, requestedBy: dana });
+  assert.equal(again.state, "COMMITTED", "the failed attempt no longer holds its entries");
+});
+
+test("startReversal checks its request, and reversal() refuses an id it doesn't know", async () => {
+  const w = world();
+  const runId = await d881(w);
+  const nothing = await w.recorder.startReversal(runId, { scope: { entries: ["e4"] }, requestedBy: dana });
+  assert.equal(nothing.state, "NOTHING_TO_REVERSE");
+  const bad = (req: unknown) => w.recorder.startReversal(runId, req as never);
+  for (const req of [{ scope: { from: 2 } }, { scope: { from: "2" }, requestedBy: dana }, { scope: { entries: "e2" }, requestedBy: dana }, { requestedBy: dana }]) {
+    await assert.rejects(bad(req), (e: unknown) => e instanceof HatpError && e.code === "PLAN_INVALID", JSON.stringify(req));
+  }
+  assert.throws(() => w.recorder.reversal("rev_nope"), (e: unknown) => e instanceof HatpError && e.code === "TXN_UNKNOWN");
+  await assert.rejects(w.recorder.reversalDone("rev_nope"), (e: unknown) => e instanceof HatpError && e.code === "TXN_UNKNOWN");
 });

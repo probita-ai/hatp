@@ -248,6 +248,47 @@ const recorder = createRecorder({ id, signer, keyring, servers: (id) => servers.
 
 **Run Records.** `serveJournalRuns(server, recorder, { recorderId, keys, authorize })` serves `hatp/journal/get`. A reader who isn't authorised gets `RUN_UNKNOWN`, the same answer as for a run that doesn't exist. `mcpRecorder(id, client).get(runId)` reads a record, and `verifyRunRecord` checks it against the keys the Recorder advertised.
 
+**Undo over MCP** (since 0.3.2). Add `reverse: { authorize }` and the server also takes `hatp/journal/reverse`, and answers `hatp/txn/status` for its reversals (J§10.2). The reverse request returns the Reversal Plan at once; approval can take hours, and status follows the reversal to its signed record.
+
+```ts
+serveJournalRuns(server, recorder, {
+  recorderId: recorder.id, keys: [signer.publicJwk],
+  authorize: (run, extra) => run.onBehalfOf === userOf(extra),
+  // Ask only as yourself: whoever asks can't approve, so a false requestedBy would approve their own undo.
+  reverse: { authorize: (run, req, extra) => req.requestedBy === userOf(extra) },
+});
+
+const remote = mcpRecorder(recorder.id, client);
+const started = await remote.reverse(runId, { scope: { from: 2 }, requestedBy: dana, reason: "Wrong deal" });
+if (started.state === "PREPARING") {
+  const end = await remote.reversalDone(started.reversalId); // polls hatp/txn/status
+  console.log(end.state, end.outcomes); // COMMITTED { e3: "reversed", e2: "reversed" }
+}
+```
+
+A session that can't read the run gets `RUN_UNKNOWN` for the run and `TXN_UNKNOWN` for its reversals. If the same server also answers `hatp/txn/status` as a participant or gateway (`serveHatp`), call `serveJournalRuns` after it: other transactions' status still goes to the participant.
+
+**The Recorder as a proxy** (since 0.3.2). An agent that knows nothing about HATP connects to the Recorder instead of its tool servers. `serveRecorderProxy` offers their tools and forwards each call through `recorder.call()`, so it is journaled and gated by the autonomy policy:
+
+```ts
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { serveRecorderProxy } from "hatp-mcp";
+
+// One per agent session, with the identity the session authenticated as.
+const proxy = new Server({ name: "acme-tools", version: "1.0.0" }, { capabilities: {} });
+serveRecorderProxy(proxy, recorder, {
+  backends: [{ id: "mcp://crm.acme.com/hatp", client: crmClient }, { id: "mcp://notes.example", client: notesClient, prefix: "notes_" }],
+  run: (extra) => recorder.startRun({ agent: agentOf(extra), onBehalfOf: userOf(extra) }),
+});
+```
+
+- Each backend's `id` must be the participant URI the Recorder's `servers` resolves it to.
+- The agent gets each tool's own result. `_meta["hatp/journal"]` tells it the run, the entry and the undo window, never the compensation token.
+- A refusal is the HATP error it is (`UNDO_POLICY_BLOCKED`, `APPROVAL_REQUIRED`, or the tool server's own), with the `entryId`. A call that got no answer is `OUTCOME_UNKNOWN`: it may have run.
+- Two backends offering the same tool name are refused until one gets a `prefix`.
+- The run is closed when the session closes (`closeOnExit: false` keeps it open).
+- Make the proxy the agent's only path to the backends, and run it outside the agent's control: an agent that can reach a backend directly can skip the journal. Only tools are forwarded, not resources or prompts.
+
 ## Behavior
 
 - **Capabilities:** the HATP capability now lives in an `hatp` member of `capabilities.extensions["ai.probita/human-gateway"]`, next to the gateway and gated-server settings. For now `serveHatp` also advertises it at the old `capabilities.experimental.hatp`, so clients built with hatp-mcp 0.2.0 still work, and clients read either location (`hatpCapabilityOf(client)`). The old location will be dropped in a later minor release.

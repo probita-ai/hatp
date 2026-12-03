@@ -333,6 +333,33 @@ test("a crash mid-reversal: the logged decision is finished after the restart, a
   assert.deepEqual(second.recorder.review(runId).closed.map((i) => i.reason), ["reversed", "reversed"]);
 });
 
+test("a restarted Recorder still reports its reversals: one that ended before the crash, and one it finished after", async () => {
+  const c = crm();
+  const signer = createSigner("mcp://recorder.acme.com/hatp");
+  const first = world({ crm: c, signer });
+  const runId = first.recorder.startRun({ agent, onBehalfOf: dana });
+  await first.recorder.call(runId, { participant: c.id, tool: "update_deal", arguments: { deal: "D-1", stage: "Won" } });
+  await first.recorder.call(runId, { participant: c.id, tool: "update_deal", arguments: { deal: "D-2", stage: "Won" } });
+  const ended = await first.recorder.reverse(runId, { scope: { entries: ["e1"] }, requestedBy: dana });
+  if (ended.state === "NOTHING_TO_REVERSE") assert.fail();
+  const real = c.compensate.bind(c);
+  c.compensate = () => never();
+  const cut = await first.recorder.startReversal(runId, { scope: { entries: ["e2"] }, requestedBy: dana });
+  if (cut.state !== "PREPARING") assert.fail();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(first.recorder.reversal(cut.reversalId).state, "COMMITTING");
+
+  c.compensate = real;
+  const second = world({ crm: c, signer });
+  await second.recorder.recover(first.log);
+  const a = second.recorder.reversal(ended.reversalId);
+  assert.equal(a.state, "COMMITTED");
+  assert.deepEqual(a.record, ended.record, "the signed record comes back from the log");
+  const b = second.recorder.reversal(cut.reversalId);
+  assert.equal(b.state, "COMMITTED");
+  assert.deepEqual(b.outcomes, { e2: "reversed" });
+});
+
 // ---------------------------------------------------------------------------------------------
 // Edge cases found while testing #113 and #114 before release
 

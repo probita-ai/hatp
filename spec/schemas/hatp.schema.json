@@ -630,6 +630,22 @@
         "approvals": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ApprovalGroup" } }
       }
     },
+    "ReversalStatus": {
+      "description": "hatp/txn/status for a reversal (J§10.2): where it stands, and its signed Reversal Record once it has ended.",
+      "type": "object",
+      "required": ["reversalId", "runId", "state", "plan", "planDigest"],
+      "properties": {
+        "txnId": { "type": "string" },
+        "reversalId": { "type": "string" },
+        "runId": { "type": "string" },
+        "state": { "enum": ["PREPARING", "COMMITTING", "COMMITTED", "ABORTED", "NEEDS_ATTENTION"] },
+        "plan": { "$ref": "#/$defs/ReversalPlan" },
+        "planDigest": { "$ref": "#/$defs/Digest" },
+        "outcomes": { "type": "object", "additionalProperties": { "enum": ["reversed", "failed", "skipped", "unknown"] } },
+        "record": { "type": "object", "required": ["type", "plan", "planDigest", "state"], "properties": { "type": { "const": "hatp.record" } } },
+        "error": { "type": "string" }
+      }
+    },
     "JournalCheck": {
       "description": "Result of hatp/journal/check (J§10.3). Changes nothing.",
       "type": "object",

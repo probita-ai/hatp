@@ -12,6 +12,7 @@ import type { LateSource } from "./wire.ts";
 export { HATP_ERROR, LATE_NOTIFICATION } from "./wire.ts";
 export * from "./gateway.ts";
 export * from "./journal.ts";
+export * from "./proxy.ts";
 
 /**
  * What a server advertises in `capabilities.extensions["ai.probita/human-gateway"].hatp` (spec §9). A server with
