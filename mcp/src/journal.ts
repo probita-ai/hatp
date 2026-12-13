@@ -6,8 +6,8 @@ import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { callDigest, executeReceipt, HatpError, HUMAN_GATEWAY_EXTENSION, signObject } from "hatp-protocol";
-import type { Effect, JournalCheckResult, JournalReceipt, JournalResult, JournalServer, Jwk, KeyRing, Money, Receipt, ReversalStarted, ReversalStatus, ReverseRequest, RunRecord, Signer, UndoDeclaration } from "hatp-protocol";
+import { callDigest, executeReceipt, HatpError, HUMAN_GATEWAY_EXTENSION, signObject, signPreview } from "hatp-protocol";
+import type { Effect, JournalCheckResult, JournalReceipt, JournalResult, JournalServer, Jwk, KeyRing, Money, Preview, PreviewCertainty, PreviewRequest, Receipt, ReversalStarted, ReversalStatus, ReverseRequest, RunRecord, Signer, UndoDeclaration } from "hatp-protocol";
 import { undoProblem } from "hatp-protocol";
 import { z } from "zod";
 import type { HatpCapability } from "./index.ts";
@@ -17,6 +17,7 @@ import type { Extra, RawHandler } from "./wire.ts";
 /** Where journal context travels on `tools/call`, in both directions (J§5). */
 export const JOURNAL_META = "hatp/journal";
 const CHECK = "hatp/journal/check";
+const PREVIEW = "hatp/journal/preview";
 const COMPENSATE = "hatp/txn/compensate";
 const GET = "hatp/journal/get";
 const REVERSE = "hatp/journal/reverse";
@@ -63,8 +64,16 @@ export interface JournaledTool {
   /**
    * Reverses the call. The binding has already checked the window, `ifVersion` against `currentVersion`, and that the
    * request carries `ifVersion` or `force`. Throw HatpError to refuse (for example `UNDO_CONFLICT` for rules of your own).
+   * For a tool that moves money, `returned` is what the reversal actually gave back, after any fee (J§10.4).
    */
-  compensate?(call: JournaledCall, o: { ifVersion?: string; force: boolean }): Promise<{ summary: string; version?: string; sideEffects?: string[] }>;
+  compensate?(call: JournaledCall, o: { ifVersion?: string; force: boolean }): Promise<{ summary: string; version?: string; sideEffects?: string[]; returned?: Money }>;
+  /**
+   * A dry run (J§7.1): what the call would change, read without changing anything. `effect.after` holds the fields
+   * it would set, and `effect.serverSet` the pointers the server fills in itself. `ifVersion` is the version of the
+   * record it read: the call is then refused with PREVIEW_STALE if `currentVersion` (given the previewed effect)
+   * reports another. Label it honestly: `exact` only if the call will do precisely this.
+   */
+  preview?(args: Record<string, unknown>, ctx: { caller?: string }): { certainty: PreviewCertainty; effect?: Effect; ifVersion?: string } | Promise<{ certainty: PreviewCertainty; effect?: Effect; ifVersion?: string }>;
 }
 
 type TokenRecord = JournaledCall & { done?: Receipt; pending?: Promise<{ receipt: Receipt }>; keepUntil: number };
@@ -146,6 +155,11 @@ export interface JournalState {
   store?: JournalStore;
   /** Reversals that were running when the participant stopped: their outcome is unknown, so a retry is refused. */
   interruptedReversals: Set<string>;
+  /**
+   * Previews issued and not yet used (J§7.1), by previewId. Held in memory only: after a restart, a call that
+   * carries an earlier preview is refused with PREVIEW_STALE, and the Recorder asks again.
+   */
+  previews: Map<string, { caller?: string; callDigest: string; ifVersion?: string; effect?: Effect; spent: boolean; expiresAt: number }>;
 }
 
 export interface JournalStateOptions {
@@ -156,7 +170,7 @@ export interface JournalStateOptions {
 }
 
 export function journalState(opts: JournalStateOptions = {}): JournalState {
-  const state: JournalState = { tokens: new Map(), performed: new Map(), store: opts.store, interruptedReversals: new Set() };
+  const state: JournalState = { tokens: new Map(), performed: new Map(), store: opts.store, interruptedReversals: new Set(), previews: new Map() };
   if (!opts.recover) return state;
   const now = (opts.now ?? Date.now)();
   const started = new Map<string, Extract<JournalStoreItem, { kind: "started" }>>();
@@ -203,12 +217,20 @@ export function journalState(opts: JournalStateOptions = {}): JournalState {
 function prune(state: JournalState, now: number): void {
   for (const [k, p] of state.performed) if (p.keepUntil <= now) state.performed.delete(k);
   for (const [t, r] of state.tokens) if (r.keepUntil <= now && !r.pending) { state.tokens.delete(t); state.interruptedReversals.delete(t); }
+  for (const [id, p] of state.previews) if (p.expiresAt <= now) state.previews.delete(id);
 }
 
 export interface JournalToolsOptions {
   /** The participant's key. `signer.id` is its participant URI, and `signer.kid` must start with it and "#". */
   signer: Signer;
+  /**
+   * Earlier keys, retired (`rotateSigner`) or revoked, still advertised so Recorders can check what they signed,
+   * or learn that they are no longer trusted (spec §8.2). Each kid must be in the participant's namespace.
+   */
+  previousKeys?: Jwk[];
   tools: Record<string, JournaledTool>;
+  /** How long a preview stays usable (J§7.1). Default 7200: longer than the Recorder's default time to decide. */
+  previewSeconds?: number;
   /** Shared across this participant's McpServers (one per HTTP session, say). Default: this server's own. */
   state?: JournalState;
   /**
@@ -240,6 +262,11 @@ export function journalTools(server: McpServer, opts: JournalToolsOptions): { ca
   const now = opts.now ?? Date.now;
   const id = opts.signer.id;
   if (!opts.signer.kid.startsWith(`${id}#`)) throw new Error(`hatp-mcp: key ${opts.signer.kid} is outside ${id}'s namespace`);
+  for (const k of opts.previousKeys ?? []) {
+    if (!k.kid.startsWith(`${id}#`)) throw new Error(`hatp-mcp: key ${k.kid} is outside ${id}'s namespace`);
+    if (k.kid === opts.signer.kid) throw new Error(`hatp-mcp: ${k.kid} is the current key; list only earlier ones`);
+    if (!k.retiredAt && !k.revokedAt) throw new Error(`hatp-mcp: ${k.kid} is an earlier key but says neither retiredAt nor revokedAt`);
+  }
   for (const [name, t] of Object.entries(opts.tools)) {
     const problem = undoProblem(t.undo);
     if (problem) throw new Error(`hatp-mcp: ${name}'s undo declaration is invalid: ${problem}`);
@@ -252,8 +279,8 @@ export function journalTools(server: McpServer, opts: JournalToolsOptions): { ca
   extendCapability(s, (c) => ({
     ...c,
     roles: c.roles.includes("journal") ? c.roles : [...c.roles, "journal"],
-    operations: { ...c.operations, ...Object.fromEntries(Object.entries(opts.tools).map(([n, t]) => [n, { ...c.operations?.[n], undo: t.undo, ...(t.amountFrom ? { amountFrom: t.amountFrom } : {}) }])) },
-    keys: addKey(c.keys, opts.signer.publicJwk),
+    operations: { ...c.operations, ...Object.fromEntries(Object.entries(opts.tools).map(([n, t]) => [n, { ...c.operations?.[n], undo: t.undo, ...(t.amountFrom ? { amountFrom: t.amountFrom } : {}), ...(t.preview ? { preview: true } : {}) }])) },
+    keys: [...(opts.previousKeys ?? []), opts.signer.publicJwk].reduce(addKey, c.keys),
   }));
 
   const callerOf = opts.caller ?? ((extra: Extra) => extra.authInfo?.clientId as string | undefined);
@@ -264,15 +291,15 @@ export function journalTools(server: McpServer, opts: JournalToolsOptions): { ca
   const performed = state.performed;
   const iso = (t = now()) => new Date(t).toISOString();
 
-  type Journaled = { tool: JournaledTool; runId: string; entryId: string; name: string; args: Record<string, unknown>; digest: string; key: string; who?: string };
+  type Journaled = { tool: JournaledTool; runId: string; entryId: string; name: string; args: Record<string, unknown>; digest: string; key: string; who?: string; preview?: Preview };
   const journaledOf = (req: { params?: Record<string, unknown> }, extra: Extra): Journaled | undefined => {
     const name = req.params?.name;
     const tool = typeof name === "string" ? opts.tools[name] : undefined;
-    const meta = (req.params?._meta as Record<string, unknown> | undefined)?.[JOURNAL_META] as { runId?: unknown; entryId?: unknown } | undefined;
+    const meta = (req.params?._meta as Record<string, unknown> | undefined)?.[JOURNAL_META] as { runId?: unknown; entryId?: unknown; preview?: Preview } | undefined;
     if (!tool || !meta) return undefined;
     if (typeof meta.runId !== "string" || typeof meta.entryId !== "string") throw fail("PLAN_INVALID", `${JOURNAL_META} needs runId and entryId`);
     const args = (req.params?.arguments ?? {}) as Record<string, unknown>;
-    return { tool, runId: meta.runId, entryId: meta.entryId, name: name as string, args, digest: callDigest({ runId: meta.runId, entryId: meta.entryId, tool: name as string, arguments: args }), key: JSON.stringify([meta.runId, meta.entryId]), who: callerOf(extra) };
+    return { tool, runId: meta.runId, entryId: meta.entryId, name: name as string, args, digest: callDigest({ runId: meta.runId, entryId: meta.entryId, tool: name as string, arguments: args }), key: JSON.stringify([meta.runId, meta.entryId]), who: callerOf(extra), preview: meta.preview };
   };
   /** The answer to a repeat of a call already performed or in progress, or undefined for a new call. */
   const repeatOf = (j: Journaled): Promise<unknown> | undefined => {
@@ -298,6 +325,7 @@ export function journalTools(server: McpServer, opts: JournalToolsOptions): { ca
     const repeat = repeatOf(j);
     if (repeat) return repeat;
     prune(state, now());
+    if (j.preview) await usePreview(j);
     // Stored before the call starts, so a repeat that arrives meanwhile waits for this attempt, and a repeat after a
     // restart is refused rather than run again.
     // Kept as long as its answer would be, so a repeat however late is refused, not run (J§5.2).
@@ -314,6 +342,43 @@ export function journalTools(server: McpServer, opts: JournalToolsOptions): { ca
       try { store?.append({ kind: "forgotten", key: j.key }); } catch { /* after a restart, a repeat is refused: in doubt, never run twice */ }
     });
     return slot.answer;
+  });
+
+  /**
+   * A call approved over a preview runs only while that preview holds (J§7.1): one this server issued, to this
+   * caller, for exactly this call, unused, unexpired, and for a record that hasn't moved. Refused, it is spent too,
+   * so a stale snapshot can't be sent again: the Recorder needs a fresh preview, and a fresh approval.
+   */
+  async function usePreview(j: Journaled) {
+    const id = j.preview?.previewId;
+    const kept = typeof id === "string" ? state.previews.get(id) : undefined;
+    const stale = (why: string, data: Record<string, unknown> = {}) => {
+      if (kept) kept.spent = true;
+      return fail("PREVIEW_STALE", `${j.name}: ${why}; ask for a new preview`, data);
+    };
+    if (!kept) throw stale("this server holds no such preview (it may have restarted)");
+    if (kept.spent) throw stale("the preview was already used");
+    if (kept.caller !== undefined && kept.caller !== j.who) throw stale("the preview was made for another caller");
+    if (kept.callDigest !== j.digest) throw stale("the preview was for another call");
+    if (kept.expiresAt <= now()) throw stale("the preview has expired");
+    if (kept.ifVersion !== undefined && j.tool.currentVersion) {
+      const current = await j.tool.currentVersion({ runId: j.runId, entryId: j.entryId, tool: j.name, arguments: j.args, callDigest: j.digest, effect: kept.effect ?? { summary: "" }, ...(j.who !== undefined ? { caller: j.who } : {}) });
+      if (current !== undefined && current !== kept.ifVersion) throw stale(`${kept.effect?.resource ?? j.name} is at ${current}, not ${kept.ifVersion}`, { currentVersion: current });
+    }
+    kept.spent = true;
+  }
+
+  map.set(PREVIEW, async (req, extra) => {
+    const p = (req.params ?? {}) as Partial<PreviewRequest>;
+    const tool = typeof p.tool === "string" ? opts.tools[p.tool] : undefined;
+    if (!tool?.preview) throw fail("NOT_SUPPORTED", `${String(p.tool)} offers no preview`);
+    if (typeof p.runId !== "string" || typeof p.entryId !== "string" || !p.arguments || typeof p.arguments !== "object") throw fail("PLAN_INVALID", "runId, entryId, tool and arguments required");
+    prune(state, now());
+    const who = callerOf(extra);
+    const dry = await tool.preview(p.arguments, { caller: who });
+    const preview = signPreview(opts.signer, { runId: p.runId, entryId: p.entryId, tool: p.tool!, arguments: p.arguments, certainty: dry.certainty, effect: dry.effect, ifVersion: dry.ifVersion, ttlSeconds: opts.previewSeconds, now: now() });
+    state.previews.set(preview.previewId, { ...(who !== undefined ? { caller: who } : {}), callDigest: preview.callDigest, ifVersion: dry.ifVersion, effect: dry.effect, spent: false, expiresAt: Date.parse(preview.expiresAt) });
+    return preview;
   });
 
   /**
@@ -460,7 +525,7 @@ export function journalTools(server: McpServer, opts: JournalToolsOptions): { ca
     }
     const receipt = signObject<Receipt>({
       type: "hatp.receipt", txnId: rec.runId, branchId: rec.entryId, planDigest: p.planDigest, phase: "compensate", outcome: "reversed",
-      detail: { effect: { summary: done.summary, resource: rec.effect.resource, versionBefore: force ? current : p.ifVersion, version: done.version, sideEffects: done.sideEffects ?? [] } },
+      detail: { effect: { summary: done.summary, resource: rec.effect.resource, versionBefore: force ? current : p.ifVersion, version: done.version, sideEffects: done.sideEffects ?? [], ...(done.returned ? { returned: done.returned } : {}) } },
       issuedAt: iso(), issuer: id,
     }, opts.signer);
     try { store?.append({ kind: "compensated", token, receipt }); } catch { /* it happened; after a restart, a retry is refused as in doubt */ }
@@ -514,6 +579,13 @@ export function mcpJournalServer(id: string, client: Client, opts: McpJournalSer
       return { result, journal: journal ? returned : undefined };
     },
   };
+  if (journal && ops.some(([, o]) => o.preview)) {
+    const offered = new Set(ops.flatMap(([n, o]) => (o.preview ? [n] : [])));
+    server.preview = async (req) => {
+      if (!offered.has(req.tool)) throw new HatpError("NOT_SUPPORTED", `${id} offers no preview of ${req.tool}`);
+      return request<Preview>(client, id, PREVIEW, req, opts.requestTimeoutMs);
+    };
+  }
   if (journal) {
     server.check = (req) => request<JournalCheckResult>(client, id, CHECK, req, opts.requestTimeoutMs);
     server.compensate = (req) => request<{ receipt: Receipt }>(client, id, COMPENSATE, req, opts.requestTimeoutMs);

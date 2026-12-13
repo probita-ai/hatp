@@ -263,7 +263,7 @@ Rules:
 
 - `txnId` MUST be globally unique (ULID or UUIDv7 RECOMMENDED).
 - `operation.tool` and `operation.arguments` SHOULD match an MCP tool the participant exposes, so existing tool schemas validate arguments.
-- A Plan MUST contain **at most one** `final`-tier branch (§5.3). A coordinator MUST reject a Plan with more, with `PLAN_INVALID`.
+- A Plan MUST contain **at most one** `final`-tier branch (§5.3), unless it sets `"allowMultipleFinal": true` and has at least one approval group. A coordinator MUST reject any other Plan with more than one, with `PLAN_INVALID`, and a Human Gateway MUST vote `no` with `PLAN_INVALID` on it without relying on the coordinator having checked.
 - Every `amount`, including `requirement.amount`, MUST be a finite number of zero or more, and `tolerance.amountPercent` MUST NOT be negative. A negative amount would offset a real cost in the totals, and a negative tolerance would shrink them. A coordinator MUST reject such a Plan with `PLAN_INVALID`, and a Human Gateway MUST vote `no` with `PLAN_INVALID` without relying on the coordinator having checked. Money coming back is a separate transaction, never a credit against a cost in the same Plan.
 - Sums MUST NOT differ because of binary rounding: $412.10 and $588.20 total exactly $1000.30. An implementation using floating point normalises totals to 15 significant digits before comparing them.
 - An amount is stated once, on the branch where the cost arises, so the plan's total per currency is the sum of its branches' `amount`s. A branch that moves money MUST state `amount`, unless it pays for other branches: then it names them in `settles`, like `charge` above, and states no `amount` of its own. Its planned amount is the sum of the branches it settles. A coordinator MUST reject with `PLAN_INVALID` a Plan where a settled branch is missing or has no `amount`, a branch is settled twice, the settled branches differ in currency, or a settling branch states `amount`.
@@ -307,6 +307,15 @@ Placing the single irreversible step *before* committing holds, while holds are 
 **Only one `final` step.** If two steps could each fail at commit and neither can be undone, no order is safe: whichever runs second can fail after the first has taken effect. A plan with two such steps cannot be built. One of them must offer `compensate` (for example cancel with refund), or the work must be split into separate transactions, each with its own approval.
 
 This is the same rule production transaction managers enforce. Narayana, the JBoss transaction manager, implements the last resource commit optimisation: one one-phase resource may commit at the end of two-phase commit, and a second is rejected by default (`com.arjuna.ats.jta.allowMultipleLastResources=false`). Its documentation calls the override "transactionally unsafe" and recommends wrapping the extra resources in compensating transactions instead (Appendix A).
+
+**Accepting the risk.** Some work has no safe split: a ticket and its confirmation email, neither of which can be taken back. Like Narayana, HATP allows the override per Plan, off by default, and makes the risk visible to the person who accepts it:
+
+- The Plan sets `"allowMultipleFinal": true`. It is part of the Plan, so the plan digest, every Approval, and the Transaction Record carry it.
+- The Plan MUST have at least one approval group: a human accepts the risk, never the agent alone.
+- The Human Gateway MUST show, for each `final` step after the first, which `final` steps will already have taken effect if it fails. It computes this from the Plan alone (the reference SDK's `halfDoneRisk`), as it renders every ask from the structured Plan (§10.3).
+- `final` branches commit one at a time, in Plan order, in step 2 above. If the first fails, the coordinator rolls back as for a single `final` step. A step in doubt is handled as above, and so escalates with the holds live.
+- **Half done.** If a later `final` step fails after an earlier one took effect, the transaction can't be rolled back, and capturing the holds would pay for something incomplete. The coordinator does neither. It records a `half-done` event (the failed step, the `final` steps done, those not run, and the recovery options), leaves the compensate steps and the holds as they stand, holds live, and ends in `NEEDS_ATTENTION`. The options (`roll-back` the rest, `capture-holds`, `undo-final` where a provider can) are offered, never taken: each is a new action that needs fresh consent, as in §6.5. A coordinator that recovers from its log (§6.1) reaches the same state.
+- A verifier MUST reject a record with more than one `final` branch whose Plan doesn't set `allowMultipleFinal`, or has no approval group (§8.5).
 
 **A `final` step in doubt.** If the `final` commit gets no answer, the effect may or may not have happened: the airline may have ticketed the seat and the response got lost. Capturing the holds and voiding them would each be a guess. The coordinator MUST NOT treat the missing answer as a failure. Instead it:
 
@@ -598,13 +607,24 @@ The effective deadline is not part of the plan digest. Approvals stay bound to t
 
 - Canonical form: JSON Canonicalization Scheme (RFC 8785).
 - `planDigest = "sha256:" + base64url(SHA-256(JCS(plan)))`.
-- Every signed object is signed over `JCS(object without its "signature" field)`.
+- Every signed object is signed over `JCS(object without its "signature" field)`, and a record without its `disclosures` too (§8.6).
+- A digest or signature over an object holding sealed values covers the seals, not the values (§8.6).
 
 ### 8.2 Signatures and keys
 
 - Algorithm: Ed25519. Signature objects: `{ "alg": "Ed25519", "kid": "…", "sig": "<base64url>" }`.
 - Keys are published as JWK (OKP / Ed25519) in Human Cards, Agent Cards, the participant's MCP capability declaration (§9), or, for Human Card issuers, the organisation's discovery document (§4.5).
 - Future versions will define a JWS/COSE envelope; v0.1 keeps the detached form for simplicity.
+
+**Rotation.** Records are kept for years, and keys change: a record signed with a retired key must still verify, and a stolen key must stop being trusted.
+
+- **Key ids are never reused.** A new key gets a new `kid` in the owner's namespace (`<issuer>#key-2`). A verifier finds a signature's key by its `kid`.
+- **Retiring.** When an owner rotates, it marks the old key `"retiredAt": <time>` and signs nothing more with it. It keeps advertising the retired key beside the new one, wherever it advertised it, for as long as anything it signed with it is kept.
+- **Revoking.** An owner that learns a key was compromised marks it `"revokedAt": <time>` and keeps advertising it, so verifiers learn not to trust it.
+- **Signing time.** A signed object's signing time is the time it states: `issuedAt` (receipts, previews, Run Records), `decidedAt` (Approvals, decisions), `recordedAt` or `at`, or, for a Transaction or Reversal Record, the `at` of its last event. It is the signer's own claim.
+- **Verifying.** A verifier MUST NOT accept a signature by a revoked key, whatever its date: whoever holds a stolen key can write any date. An auditor with independent evidence of when something was signed, such as a copy archived before the compromise, MAY accept what is dated before `revokedAt`, and says so. A retired key verifies only an object whose signing time is before `retiredAt`; an object with no signing time, such as a Human Card, needs a key that is neither retired nor revoked. A directory that rotates its issuer key therefore re-issues its cards.
+- **Learning.** A verifier that sees a key's `retiredAt` or `revokedAt` keeps it, even if it later reads an older advertisement without it, and keeps the earliest date it has seen.
+- A Recorder (J§6.1) or coordinator that checks receipts as they arrive checks them against the keys as advertised then, and a verifier rechecks records against the keys as they are now. A record that verified when written can stop verifying if a key in it is later revoked: that is the intended outcome.
 
 ### 8.3 Receipts
 
@@ -698,6 +718,25 @@ Anyone holding the record and the public keys can verify offline that:
 
 In `holds-first` mode, `hold` branches' prepare and renew receipts carry `holds.basePlanDigest` instead of the plan digest; a verifier accepts them for the branches listed in `holds` and checks that each listed `holdRef` matches a yes-vote receipt under that digest. Events recorded after `end` (a `late-outcome`, §6.5) extend the same hash chain.
 
+### 8.6 Sealed values and erasure
+
+Records are kept for years and are hash-chained and signed, yet they hold personal data that privacy law can require to be deleted. A **sealed value** lets a record drop a value later and still verify. The value is replaced by a seal:
+
+```json
+{ "sealed": "sha256:…" }
+```
+
+where the digest is `"sha256:" + base64url(SHA-256(JCS({ "salt": salt, "value": value })))` and `salt` is 16 random bytes in base64url. The salt keeps anyone who guesses the value from confirming it against the seal. The value travels apart, as a **disclosure** `{ "salt", "value" }` keyed by the seal's digest, and every digest, signature and hash chain is computed over the seal. Deleting the disclosure erases the value; nothing computed over the record changes.
+
+In a transaction:
+
+- A coordinator MAY seal each branch's `operation.arguments` before computing the plan digest. Approvals, receipts, the decision and the record then bind the seals.
+- `prepare` and `quote` carry the disclosures their recipient needs, in `disclosures`: a participant gets its own branch's values only, and a Human Gateway every branch's, since the approver must see what they approve (§10.3). A participant or gateway that is not disclosed a value it needs, or whose disclosure doesn't match its seal, votes `no` with `PLAN_MISMATCH`.
+- The Transaction Record carries the disclosures it has in `disclosures`, outside its signature. A verifier checks each one against its seal. A missing one was erased or withheld, and is not a problem: the record still proves who approved which digest, and the parties that kept the value can still show it matches.
+- The coordinator's log keeps only seals. A record a coordinator rebuilds from its log (§6.1) carries no disclosures.
+
+What a seal does not hide: identities in the clear (`onBehalfOf`, approvers, `initiator`) SHOULD be pseudonymous identifiers that the organisation maps to people, so that deleting the mapping erases the person. Receipts' `detail` and agent-written `purpose` SHOULD NOT carry personal data. The Journal seals more of its records, and records erasures in its chain ([Journal](hatp-journal.md) J§6.5).
+
 ---
 
 ## 9. MCP binding
@@ -764,6 +803,7 @@ JSON-RPC errors use code `-32050` with `data.hatpCode`:
 | `UNDO_POLICY_BLOCKED` | The Recorder's autonomy policy blocks this call |
 | `OUTCOME_UNKNOWN` | A journal participant can't tell whether a call or compensation took effect, since it was running when the participant stopped. The only code that doesn't mean "not performed" |
 | `RUN_UNKNOWN` | No such run, or the caller may not see it |
+| `PREVIEW_STALE` | A call approved over a preview no longer matches it: the record moved, or the preview was used, expired or isn't the caller's. Nothing was done ([Journal](hatp-journal.md) J§7.1) |
 
 ### 10.2 Threats and mitigations
 
@@ -774,9 +814,12 @@ JSON-RPC errors use code `-32050` with `data.hatpCode`:
 | Target changes between approval and commit | `compensate` and `final` participants return `preconditions` at prepare and refuse a commit if a version or scope changed (§7.3); the transaction rolls back. |
 | Agent forges or inflates authority claims | Authority is enforced by the Human Gateway against org policy, never by the agent. |
 | Card spoofing | Cards are issuer-signed; consumers verify against the issuer's published keys. |
+| A signing key is stolen | Its owner marks it `revokedAt` and keeps advertising it; verifiers then accept nothing it signed, whatever date it bears (§8.2). |
+| Old records stop verifying after a routine rotation | Retired keys stay advertised with `retiredAt`, and verify what they signed before it (§8.2). |
 | Self-approval / separation-of-duty bypass | The gateway enforces org SoD rules; `onBehalfOf` and the initiator's principal are always excluded from approving their own spend. |
 | Approval fatigue (rubber-stamping) | Gateways SHOULD rate-limit asks per human, batch similar asks, and show effect summaries rather than raw text. |
 | Exposure of human contact details or workload | Channels are types only; workload and status MAY be coarse or hidden outside the org. |
+| A record must be deleted for privacy, but deleting breaks its signature and chain | Arguments are sealed before the plan is digested and disclosed apart, each participant seeing only its own; deleting a disclosure erases the value and the record still verifies (§8.6). |
 | Lease exhaustion attacks (holding inventory forever) | Participants cap `leaseSeconds` and total renewal time, and MAY require authenticated coordinators. |
 
 ### 10.3 Prompt injection into asks
@@ -812,7 +855,13 @@ Asks are what humans approve, so they are a prime target. A Human Gateway MUST r
   - Done: Recorder crash recovery ([#114](https://github.com/probita-ai/hatp/issues/114)): a durable log with an intent before each call, and `recover()`, which checks the chain, finishes the call in flight and completes an approved reversal (J§6.4).
   - Done: reversibility-gated autonomy in the reference SDK ([#58](https://github.com/probita-ai/hatp/issues/58)): `allow`, `ask` (through `hatp/ask/approve`, the principal excluded) or `block` per operation, `overrides`, `minWindowSeconds`, operations that return no version treated as `unknown`, and spending caps per run and per principal over a rolling period. Refused calls are journaled as `not-run`.
   - Done: reversal in the reference SDK ([#57](https://github.com/probita-ai/hatp/issues/57)): the reversal set with dependent entries, `check`, a Reversal Plan approved through the Human Gateway (or the principal's own request where J§8.4 allows), compensation latest first with failed entries keeping their dependencies live, and a Reversal Record that `verifyRecord` checks.
-  - Also planned: effect previews (dry-run diffs) for `compensate` and `final` tiers, multi-`final` transactions with explicit risk acceptance (opt-in per plan and recorded in the Transaction Record, like Narayana's `allowMultipleLastResources`; §5.3), and a conformance test suite.
+  - Done: effect previews for journaled calls ([#62](https://github.com/probita-ai/hatp/issues/62), J§7.1). Previews in transaction Plans remain planned.
+  - Done: multi-`final` transactions with explicit risk acceptance ([#63](https://github.com/probita-ai/hatp/issues/63)): `allowMultipleFinal`, opt-in per Plan and recorded in the Transaction Record, like Narayana's `allowMultipleLastResources` (§5.3).
+  - Done: inferred dependencies ([#61](https://github.com/probita-ai/hatp/issues/61)): links from identifiers an earlier call returned, marked `inferred`, replacing the default only by the Recorder's recorded choice, and confirmed by a reviewer (J§6.1).
+  - Done: caps and reversals ([#124](https://github.com/probita-ai/hatp/issues/124)): `perRun` never goes down; `perPeriod` may credit what a reversal's receipt says came back, by policy (J§7).
+  - Done: key rotation ([#115](https://github.com/probita-ai/hatp/issues/115)): retired keys verify what they signed before retiring, revoked keys nothing (§8.2).
+  - Done: erasure ([#112](https://github.com/probita-ai/hatp/issues/112)): sealed values, chained and signed as salted digests and disclosed apart, so a value can be erased while the record still verifies (§8.6, J§6.5).
+  - Done: the conformance suite ([#64](https://github.com/probita-ai/hatp/issues/64), [conformance.md](conformance.md)): vectors for canonical JSON, digests, signatures, Transaction Records and Run Records, and behaviour checks for participants and journal servers. A journal server that passes them has its undo listed as exercised.
 
 ---
 
@@ -859,4 +908,4 @@ A conformance figure can't tell an enforced rule from an absent one when inputs 
 | V10 | A negative tolerance shrinking the total | §5.1 | $25,000 with `amountPercent` of -99 | As V9, `PLAN_INVALID` |
 | V11 | A negative quote written into the plan after validation | §5.1 | In `approval-first`, a participant quotes -$24,000 | Gateway receipt `PLAN_INVALID`; nobody is asked |
 
-A new rule SHOULD arrive with a planted violation here, and an implementation claiming conformance SHOULD run them all. The conformance suite planned for v0.3 (§11) starts from this list.
+A new rule SHOULD arrive with a planted violation here, and an implementation claiming conformance SHOULD run them all. The conformance suite ([conformance.md](conformance.md)) adds record vectors and behaviour checks any implementation can run.

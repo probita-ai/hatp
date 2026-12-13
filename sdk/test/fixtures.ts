@@ -88,6 +88,8 @@ export interface WorldOptions {
   passkeys?: string[];
   /** Passed to the gateway: how long action approvals stay valid. */
   actionApprovalTtlSeconds?: number;
+  /** The email server's send_confirmation (a second final step, spec §5.3) is refused at commit. */
+  emailFail?: boolean;
 }
 
 export function buildWorld(o: WorldOptions = {}) {
@@ -252,7 +254,23 @@ export function buildWorld(o: WorldOptions = {}) {
     },
   });
 
-  const all: Participant[] = [airline, hotel, calendar, payments, gateway];
+  // A second irreversible step, for plans that accept more than one (allowMultipleFinal, spec §5.3).
+  const email = createResourceParticipant({
+    id: "mcp://email.acme.com/hatp",
+    signer: signer("mcp://email.acme.com/hatp"),
+    operations: {
+      send_confirmation: {
+        tier: "final",
+        async prepare() { return { ok: true }; },
+        async commit() {
+          if (o.emailFail) throw new Error("mailbox rejected the message");
+          effects.push("email:sent");
+          return {};
+        },
+      },
+    },
+  });
+  const all: Participant[] = [airline, hotel, calendar, payments, email, gateway];
   const coordinatorSigner = signer("agent://acme.com/coordinator");
   const log = new MemoryLog();
   const coordinator = createCoordinator({
@@ -266,7 +284,7 @@ export function buildWorld(o: WorldOptions = {}) {
     ...o.coordinator,
   });
 
-  return { coordinator, gateway, gatewaySigner, keyring, directory, authenticators, airline, hotel, calendar, payments, asked, voteAsks, actionAsks, questionAsks, effects, log, issuer, calendarGuard };
+  return { coordinator, gateway, gatewaySigner, keyring, directory, authenticators, airline, hotel, calendar, payments, email, asked, voteAsks, actionAsks, questionAsks, effects, log, issuer, calendarGuard };
 }
 
 export function tripPlan(overrides: Partial<Plan> = {}, approvalOverrides: Partial<NonNullable<Plan["approvals"]>[number]> = {}): Plan {

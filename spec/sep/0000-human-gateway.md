@@ -192,6 +192,7 @@ An **Action** is the structured description of what is approved. This SEP define
 - `arguments` are exactly the arguments the requester will send in `tools/call`.
 - `toolDigest` is OPTIONAL. When present it is the digest (§7) of the tool's definition as returned by `tools/list`: `name`, `description`, `inputSchema`, and `annotations` if present. It binds the approval to the version of the tool the human was shown.
 - `payment` is OPTIONAL. It is REQUIRED when the tool is paid and the server, not the arguments, sets the price and payee (§6.1). It states the most the human agrees to pay, and to whom.
+- `preview` is OPTIONAL: the gated server's own signed dry run of this call, which a Recorder fetches before asking ([HATP Journal](../hatp-journal.md) J§7.1). The gateway shows it, with its `certainty` label, as what the server says the call will do. The requester sends it back with the call, in `_meta["hatp/journal"].preview`.
 
 ```json
 {
@@ -327,7 +328,7 @@ The requester passes the Approvals in the `tools/call` request:
 
 Before running a gated tool, the server MUST check all of the following and MUST NOT run the tool if any check fails:
 
-1. Each Approval's `actionDigest` equals the digest of `{ type: "mcp.tools/call", server: <own serverId>, tool: <name>, arguments: <arguments as received> }`, plus `toolDigest` when the Approval's action carried one, plus `payment` for a paid tool (§6.1). The server can only recompute that digest if it knows the `toolDigest` value, so a gated server that accepts `toolDigest` MUST compute it from its current tool definition. A changed definition then fails this check. For a paid tool, the `payment` the requester passed MUST also match the server's own terms (§6.1).
+1. Each Approval's `actionDigest` equals the digest of `{ type: "mcp.tools/call", server: <own serverId>, tool: <name>, arguments: <arguments as received> }`, plus `toolDigest` when the Approval's action carried one, plus `payment` for a paid tool (§6.1), plus `preview` when the call carries one back (J§7.1). The server can only recompute that digest if it knows the `toolDigest` value, so a gated server that accepts `toolDigest` MUST compute it from its current tool definition. A changed definition then fails this check. For a paid tool, the `payment` the requester passed MUST also match the server's own terms (§6.1).
 2. The signature verifies against a key of `issuer`, where `issuer` is in `trustedGateways`. For a `human-signed` Approval, the passkey assertion also verifies against the approver's card, issued by a trusted gateway (§7.1).
 3. `audience` equals the server's `serverId`.
 4. `decidedAt` ≤ now < `expiresAt`.

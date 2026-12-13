@@ -1,12 +1,14 @@
 // Coordinator: runs the HATP transaction state machine (spec §5–§7) and emits a
 // signed, hash-chained Transaction Record (spec §8.5).
 import { appendFileSync, readFileSync } from "node:fs";
-import { amountProblem, plannedAmount } from "./amounts.ts";
+import { amountProblem, finalsProblem, halfDoneRisk, plannedAmount } from "./amounts.ts";
 import { hashObject, planDigest, signObject } from "./crypto.ts";
 import type { KeyRing, Signer } from "./crypto.ts";
 import type { ReversalRecord } from "./journal.ts";
 import { parseHumanAddress } from "./directory.ts";
 import { routingCheck } from "./human-gateway.ts";
+import { disclosureProblem, isSealed, seal, sealsIn, withoutDisclosures } from "./sealing.ts";
+import type { Disclosures } from "./sealing.ts";
 import { setLongTimeout } from "./timers.ts";
 import type { LongTimer } from "./timers.ts";
 import { HatpError } from "./types.ts";
@@ -92,6 +94,12 @@ export interface CoordinatorOptions {
   /** When given, every human-signed approval's passkey assertion must verify against the approver's card. */
   cards?: CardSource;
   log?: TxnLog;
+  /**
+   * Seal each branch's arguments before the plan is digested (spec §8.6): the plan, its approvals, receipts and
+   * events carry only seals, each participant is disclosed its own branch's values and each Human Gateway all of
+   * them, and the record carries them as `disclosures`, outside its signature, so they can be erased.
+   */
+  seal?: boolean;
   leaseSeconds?: number;
   safetyMarginSeconds?: number;
   phase2EstimateSeconds?: number;
@@ -127,7 +135,8 @@ export function validatePlan(plan: Plan, now = Date.now()): void {
     if (ids.has(b.branchId)) fail(`duplicate branchId ${b.branchId}`);
     ids.add(b.branchId);
   }
-  if (plan.branches.filter((b) => b.tier === "final").length > 1) fail("at most one final-tier branch: declare the others compensate if they can be undone, or split the plan (spec §5.3)");
+  const finals = finalsProblem(plan);
+  if (finals) fail(finals);
   const badAmount = amountProblem(plan);
   if (badAmount) fail(badAmount);
   const settled = new Set<string>();
@@ -182,6 +191,24 @@ export function createCoordinator(opts: CoordinatorOptions) {
     let plan: Plan = structuredClone(input);
     validatePlan(plan, now());
     const txnId = plan.txnId;
+    // Sealing (spec §8.6): before any digest, so every digest and signature covers only seals.
+    const disclosures: Disclosures = {};
+    if (opts.seal) {
+      for (const b of plan.branches) {
+        if (isSealed(b.operation.arguments)) continue;
+        const s = seal(b.operation.arguments);
+        disclosures[s.seal.sealed] = s.disclosure;
+        b.operation = { ...b.operation, arguments: s.seal as unknown as Record<string, unknown> };
+      }
+    }
+    const sealing = Object.keys(disclosures).length > 0;
+    // A participant is disclosed its own branch's values; a Human Gateway every value, since its approver must see them.
+    const disclosedTo = (branchId: string): { disclosures?: Disclosures } => {
+      if (!sealing) return {};
+      if (branchId.startsWith("approval:")) return { disclosures };
+      const b = plan.branches.find((x) => x.branchId === branchId);
+      return { disclosures: Object.fromEntries(sealsIn(b?.operation.arguments).filter((d) => disclosures[d]).map((d) => [d, disclosures[d]])) };
+    };
     if (!plan.escalation && opts.escalationLeadSeconds) plan.escalation = { leadSeconds: opts.escalationLeadSeconds };
     // If the final step ends up in doubt, a human needs leadSeconds to resolve it before the first hold
     // ends, on top of phase 2's margin. Every deadline derived from a hold's end reserves that time.
@@ -215,7 +242,7 @@ export function createCoordinator(opts: CoordinatorOptions) {
     const holds = plan.branches.filter((b) => b.tier === "hold");
     const draft = structuredClone(plan);
     const draftDigest = planDigest(draft);
-    const phase0 = (branchId: string) => ({ txnId, branchId, planDigest: draftDigest, plan: draft, leaseSeconds });
+    const phase0 = (branchId: string) => ({ txnId, branchId, planDigest: draftDigest, plan: draft, leaseSeconds, ...disclosedTo(branchId) });
     const quotes: Record<string, Quote> = {};
     const choosing = !plan.prepareOrder && holds.length > 0 && (plan.approvals ?? []).length > 0;
     if (plan.prepareOrder === "approval-first" || choosing) {
@@ -390,7 +417,7 @@ export function createCoordinator(opts: CoordinatorOptions) {
       let vote: Vote;
       const p = participant(b.participant);
       try {
-        vote = await p.prepare({ txnId, branchId: b.branchId, planDigest: digest, plan, leaseSeconds });
+        vote = await p.prepare({ txnId, branchId: b.branchId, planDigest: digest, plan, leaseSeconds, ...disclosedTo(b.branchId) });
       } catch (e) {
         return markNo(b.branchId, e instanceof HatpError ? e.code : "ERROR", (e as Error).message);
       }
@@ -714,10 +741,12 @@ export function createCoordinator(opts: CoordinatorOptions) {
       }
     };
 
+    const finalsDone: string[] = [];
     for (const b of [...byTier("compensate"), ...byTier("final")]) {
       try {
         const r = await commitOne(b.branchId, b.participant);
         if (b.tier === "compensate") done.push({ branchId: b.branchId, participant: b.participant, token: r.compensationToken ?? "" });
+        else finalsDone.push(b.branchId);
       } catch (e) {
         let message = (e as Error).message;
         // Only an answer from the participant (an HATP error) proves the effect did not happen.
@@ -725,6 +754,7 @@ export function createCoordinator(opts: CoordinatorOptions) {
           const outcome = await resolveInDoubt(b, message);
           if (outcome === "committed") {
             state = "COMMITTING";
+            finalsDone.push(b.branchId);
             continue;
           }
           if (outcome === "escalated") {
@@ -737,6 +767,20 @@ export function createCoordinator(opts: CoordinatorOptions) {
           message = outcome.failed;
         }
         branchState[b.branchId] = "FAILED";
+        if (finalsDone.length) {
+          // An earlier final step took effect and can't be undone (allowMultipleFinal, spec §5.3): the
+          // transaction is half done. Rolling back the rest, or capturing the holds, would each be a guess, so
+          // everything is left as it stands, holds live, for a human to choose; the options are offered, not taken.
+          const live = byTier("hold").map((h) => h.branchId);
+          const notRun = byTier("final").map((f) => f.branchId).filter((id) => id !== b.branchId && !finalsDone.includes(id));
+          const options: RecoveryOption[] = [{ kind: "roll-back", branches: [...done.map((d) => d.branchId), ...live] }];
+          if (live.length) options.push({ kind: "capture-holds", branches: live });
+          for (const id of finalsDone) if (participant(plan.branches.find((x) => x.branchId === id)!.participant).compensate) options.push({ kind: "undo-final", branchId: id });
+          state = "NEEDS_ATTENTION";
+          emit("half-done", { failed: b.branchId, message, done: [...finalsDone], notRun, options });
+          emit("end", { state });
+          return finish();
+        }
         await rollback(b.branchId, message);
         emit("end", { state });
         return finish();
@@ -760,10 +804,11 @@ export function createCoordinator(opts: CoordinatorOptions) {
     return finish();
 
     function finish(): TransactionRecord {
-      return signObject<TransactionRecord>(
+      const record = signObject<TransactionRecord>(
         { type: "hatp.record", plan, planDigest: digest, state, branches: branchState, approvals, receipts, decision, events, issuer: opts.id },
         opts.signer,
       );
+      return sealing ? { ...record, disclosures } : record;
     }
   }
 
@@ -852,11 +897,14 @@ export function createCoordinator(opts: CoordinatorOptions) {
         state = "COMMITTED";
         const tier = (t: string) => plan.branches.filter((b) => b.tier === t && branchState[b.branchId] !== "COMMITTED");
         let failure: { branchId: string; message: string; known: boolean } | undefined;
+        // Final steps committed before the crash: with allowMultipleFinal, a later failure leaves them standing.
+        const finalsDone = plan.branches.filter((b) => b.tier === "final" && branchState[b.branchId] === "COMMITTED").map((b) => b.branchId);
         for (const b of [...tier("compensate"), ...tier("final")]) {
           try {
             const r = await send(b.branchId, "commit", commitDecision);
             branchState[b.branchId] = "COMMITTED";
             if (r && "compensationToken" in r && r.compensationToken) tokens[b.branchId] = r.compensationToken as string;
+            if (b.tier === "final") finalsDone.push(b.branchId);
             emit("committed", { branchId: b.branchId });
           } catch (e) {
             failure = { branchId: b.branchId, message: (e as Error).message, known: e instanceof HatpError };
@@ -867,6 +915,12 @@ export function createCoordinator(opts: CoordinatorOptions) {
           // No answer from the final step: as in a live run, nobody can say whether it took effect.
           branchState[failure.branchId] = "IN_DOUBT";
           emit("in-doubt", { branchId: failure.branchId, message: failure.message });
+          state = "NEEDS_ATTENTION";
+        } else if (failure && finalsDone.length) {
+          // Half done, as in a live run: left as it stands, holds live, for a human (spec §5.3).
+          branchState[failure.branchId] = "FAILED";
+          const notRun = plan.branches.filter((b) => b.tier === "final" && b.branchId !== failure!.branchId && !finalsDone.includes(b.branchId)).map((b) => b.branchId);
+          emit("half-done", { failed: failure.branchId, message: failure.message, done: finalsDone, notRun });
           state = "NEEDS_ATTENTION";
         } else if (failure) {
           branchState[failure.branchId] = "FAILED";
@@ -963,14 +1017,29 @@ function verifyReversal(record: ReversalRecord, keyring: KeyRing, opts: { cards?
 
 function verifyTransaction(record: TransactionRecord, keyring: KeyRing, opts: { cards?: CardSource; reversal?: boolean } = {}): { ok: boolean; problems: string[] } {
   const problems: string[] = [];
-  if (!keyring.verify(record)) problems.push("record signature invalid");
+  if (!keyring.verify(withoutDisclosures(record))) problems.push("record signature invalid");
   if (planDigest(record.plan) !== record.planDigest) problems.push("plan digest mismatch");
+  // Disclosures (spec §8.6): each opens a seal in the plan. One that is missing was erased or withheld; that is not a problem.
+  const seals = new Set(sealsIn(record.plan));
+  for (const [d, disclosure] of Object.entries(record.disclosures ?? {})) {
+    if (!seals.has(d)) problems.push(`disclosure ${d}: no seal in the plan`);
+    else {
+      const problem = disclosureProblem(d, disclosure);
+      if (problem) problems.push(`disclosure ${d}: ${problem}`);
+    }
+  }
+  // More than one final step only with the risk accepted in the plan, and a human group to accept it (spec §5.3).
+  const finals = finalsProblem(record.plan);
+  if (finals) problems.push(`plan: ${finals}`);
 
   let prev = "sha256:genesis";
   for (const e of record.events) {
     if (e.prevHash !== prev) problems.push(`event ${e.seq} breaks the hash chain`);
     prev = hashObject(e);
   }
+  // A chain rebuilt around a removed event still links; its seq can't hide the gap (spec §8.5).
+  const gap = record.events.findIndex((e, i) => e.seq !== i);
+  if (gap >= 0) problems.push(`events are not gap-free: seq ${record.events[gap].seq} where ${gap} was expected`);
   // holds-first: holds were placed, and renewed while being placed, under the plan before the holds block went in.
   const held = record.plan.holds;
   const underBase = (r: Receipt) => !!held && r.planDigest === held.basePlanDigest && (r.phase === "prepare" || r.phase === "renew") && r.branchId in held.branches;

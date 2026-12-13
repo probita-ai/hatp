@@ -1,7 +1,7 @@
 // Human Gateway: humans as transaction participants (spec §6.3, §8.4).
 // Resolves human:// addresses, delivers asks over pluggable channels, escalates on SLA
 // expiry, enforces quorum, and returns approvals signed over the plan digest.
-import { amountProblem, exact, withTolerance } from "./amounts.ts";
+import { amountProblem, exact, finalsProblem, halfDoneRisk, withTolerance } from "./amounts.ts";
 import { nonce, planDigest, signObject } from "./crypto.ts";
 import type { Signer } from "./crypto.ts";
 import { actionAmount, actionChallenge, actionDigest } from "./actions.ts";
@@ -16,6 +16,8 @@ import { setLongTimeout } from "./timers.ts";
 import type { LongTimer } from "./timers.ts";
 import { HatpError } from "./types.ts";
 import type { ReversalPlan } from "./journal.ts";
+import { disclosureProblem, isSealed, opened } from "./sealing.ts";
+import type { Disclosures } from "./sealing.ts";
 import type { Approval, ApprovalGroup, Assurance, Signature, CommitResult, Estimate, HatpCode, HumanCard, Money, Participant, PhaseRequest, Plan, PrepareRequest, Receipt, Routing, StatusRequest, TightenRequest, Vote, WebAuthnAssertion } from "./types.ts";
 
 /** Decision-relevant content, always rendered from the structured plan (spec §10.3). */
@@ -25,6 +27,11 @@ export interface AskSummary {
   deadline: string;
   decideBy: string;
   lines: { participant: string; tool: string; arguments: Record<string, unknown>; amount?: Money; settles?: string[]; tier: string }[];
+  /**
+   * For a plan that accepts more than one final step (`allowMultipleFinal`, spec §5.3): for each final step after
+   * the first, the irreversible steps that will already have happened if it fails. Channels MUST show it.
+   */
+  halfDone?: { ifFails: { participant: string; tool: string }; leavesDone: { participant: string; tool: string }[] }[];
   totals: Money[];
   /** The most this approval allows: `totals` plus tolerance on anything not yet held. Equal to `totals` when nothing can move (spec §10.3). */
   maxTotals: Money[];
@@ -308,7 +315,7 @@ export function routingCheck(plan: Plan, group: ApprovalGroup): Pick<Routing, "a
   }
 }
 
-export function summarize(plan: Plan, group: ApprovalGroup): AskSummary {
+export function summarize(plan: Plan, group: ApprovalGroup, disclosures?: Disclosures): AskSummary {
   if ((plan as { hatp: string }).hatp === "0.3") return summarizeReversal(plan as unknown as ReversalPlan, group);
   // holds-first: the real held amounts are in the signed plan, so those are what the human sees.
   const held = (b: Plan["branches"][number]) => plan.holds?.branches[b.branchId]?.amount;
@@ -327,10 +334,15 @@ export function summarize(plan: Plan, group: ApprovalGroup): AskSummary {
     initiator: plan.initiator,
     deadline: plan.deadline,
     decideBy: group.decideBy,
-    lines: plan.branches.map((b) => ({ participant: b.participant, tool: b.operation.tool, arguments: b.operation.arguments, amount: shown(b), settles: b.settles, tier: b.tier })),
+    lines: plan.branches.map((b) => ({ participant: b.participant, tool: b.operation.tool, arguments: opened(b.operation.arguments, disclosures), amount: shown(b), settles: b.settles, tier: b.tier })),
     totals: sum(shown),
     maxTotals: sum(most),
+    ...(plan.allowMultipleFinal ? { halfDone: halfDoneRisk(plan).map((r) => ({ ifFails: step(r.ifFails), leavesDone: r.leavesDone.map(step) })) } : {}),
   };
+  function step(id: string) {
+    const b = plan.branches.find((x) => x.branchId === id)!;
+    return { participant: b.participant, tool: b.operation.tool };
+  }
 }
 
 /** A Reversal Plan's ask: rendered from its structured branches, as for any Plan (§10.3). */
@@ -464,6 +476,9 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
     if (!group) throw new HatpError("TXN_UNKNOWN", `no approval group ${groupId}`);
     const { failure, ...check } = routingCheck(req.plan, group);
     if (failure) return { group, candidates: [], routing: { ...check, humans: [] }, failure };
+    // Checked here too, not left to the coordinator: nobody is asked to approve a plan that can end half done unawares.
+    const finals = (req.plan as { hatp: string }).hatp === "0.1" ? finalsProblem(req.plan) : undefined;
+    if (finals) return { group, candidates: [], routing: { ...check, humans: [] }, failure: { code: "PLAN_INVALID", message: finals } };
     const exclude = req.plan.onBehalfOf ? [req.plan.onBehalfOf] : [];
     const result = opts.directory.evaluate({ address: group.address, requirement: group.requirement, amounts: check.checked === "absent" ? [] : check.checked, exclude, deadline: group.decideBy, assurance: group.assurance, now: now() });
     const candidates = result.candidates.map((c) => c.id);
@@ -613,6 +628,12 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
   async function decideVote(req: PrepareRequest): Promise<Vote> {
     const no = (code: string, message: string, routing?: Routing): Vote => ({ vote: "no", reason: { code, message }, receipt: receipt("prepare", req, "no", { code, routing }) });
     if (planDigest(req.plan) !== req.planDigest) return no("PLAN_MISMATCH", "plan digest does not match plan");
+    // A human approves only what they can see: every sealed value must be disclosed to the gateway (spec §8.6).
+    for (const b of (req.plan as Plan).branches ?? []) {
+      const a = b.operation?.arguments;
+      const problem = isSealed(a) ? disclosureProblem(a.sealed, req.disclosures?.[a.sealed]) : undefined;
+      if (problem) return no("PLAN_MISMATCH", `branch ${b.branchId}'s arguments are sealed: ${problem}`);
+    }
     let group: ApprovalGroup;
     let candidates: string[];
     let routing: Routing;
@@ -642,7 +663,7 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
     };
     inflight.set(key, { ctl: txnCtl, reschedule });
     const roleAddress = group.address.split("?")[0];
-    const summary = summarize(req.plan, group);
+    const summary = summarize(req.plan, group, req.disclosures);
 
     reschedule();
     const { approvals, rejected } = await askUntilDecided<Approval>({

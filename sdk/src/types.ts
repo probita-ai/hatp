@@ -1,4 +1,5 @@
 // Core HATP v0.1 types. Mirrors spec/schemas/hatp.schema.json.
+import type { Disclosures } from "./sealing.ts";
 
 export type Tier = "hold" | "compensate" | "final";
 
@@ -12,6 +13,13 @@ export interface Jwk {
   kty: "OKP";
   crv: "Ed25519";
   x: string;
+  /**
+   * Rotated out at this time (spec §8.2): it signs nothing new, and verifies only what was signed before it. The
+   * owner keeps advertising it, so older records still verify.
+   */
+  retiredAt?: string;
+  /** Reported compromised at this time (spec §8.2): it is no longer trusted for anything, whatever it signed. */
+  revokedAt?: string;
 }
 
 /**
@@ -76,6 +84,7 @@ export interface Branch {
   branchId: string;
   participant: string;
   tier: Tier;
+  /** `arguments` may be sealed (spec §8.6): `{ "sealed": digest }`, its value disclosed to this participant only. */
   operation: { tool: string; arguments: Record<string, unknown> };
   amount?: Money;
   /** Branches this one pays for. Its planned amount is their sum, and it states no `amount` of its own (spec §5.1). */
@@ -127,6 +136,12 @@ export interface Plan {
     basePlanDigest: string;
     branches: Record<string, HeldBranch>;
   };
+  /**
+   * Accepts the risk of more than one `final` branch (spec §5.3): run in Plan order, a later one can fail after
+   * an earlier one took effect, leaving the transaction half done. Needs an approval group, and the ask says
+   * which steps could end half done. Like Narayana's `allowMultipleLastResources`, it is off by default.
+   */
+  allowMultipleFinal?: boolean;
   /** txnId of the transaction this one recovers from (spec §6.5). */
   recoveryOf?: string;
   /** What the principal consented to in advance, should recovery be needed. */
@@ -239,6 +254,11 @@ export interface PrepareRequest {
   planDigest: string;
   plan: Plan;
   leaseSeconds: number;
+  /**
+   * The values behind the plan's seals this recipient needs (spec §8.6): a participant gets its own branch's, a
+   * Human Gateway every branch's, so the approver sees them. Outside the plan digest.
+   */
+  disclosures?: Disclosures;
 }
 
 /** Ask a participant for its current vote on a branch that voted `pending` (spec §7.7). */
@@ -361,6 +381,8 @@ export interface TransactionRecord {
   events: TxnEvent[];
   issuer: string;
   signature?: Signature;
+  /** The values behind the plan's seals, by seal digest (spec §8.6). Outside the signature: erasing one leaves it valid. */
+  disclosures?: Disclosures;
 }
 
 /**
@@ -401,6 +423,7 @@ export type HatpCode =
   | "UNDO_VERSION_REQUIRED"
   | "UNDO_UNVERIFIED"
   | "OUTCOME_UNKNOWN"
+  | "PREVIEW_STALE"
   | "UNDO_POLICY_BLOCKED"
   | "RUN_UNKNOWN";
 

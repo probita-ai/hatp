@@ -7,7 +7,7 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import { ErrorCode, ListResourcesRequestSchema, McpError, ReadResourceRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { CallToolResult, ServerNotification, ServerRequest, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { HatpError, HUMAN_GATEWAY_EXTENSION, verifyObject } from "hatp-protocol";
-import type { ActionApproval, ApprovalGate, AskApproveRequest, LateDecision, AskApproveResult, AskContext, AskQuestionRequest, AskQuestionResult, Assurance, HatpCode, HumanCard, Jwk, Payment, PaymentTerms, Question, QuestionKind, Requires } from "hatp-protocol";
+import type { ActionApproval, ApprovalGate, AskApproveRequest, LateDecision, AskApproveResult, AskContext, AskQuestionRequest, AskQuestionResult, Assurance, HatpCode, HumanCard, Jwk, Payment, PaymentTerms, Preview, Question, QuestionKind, Requires } from "hatp-protocol";
 import { z } from "zod";
 import { advertiseExtension, bare, extensionOf, handlers, hatpCodeOf, journalRepeats, listenLate, lowLevel, pushLate, request, toMcpError } from "./wire.ts";
 
@@ -365,7 +365,9 @@ export function gateTools(server: McpServer, opts: GateToolsOptions): void {
     try {
       const listed = ((await list({ method: "tools/list", params: {} }, extra)) as { tools: Tool[] }).tools.find((t) => t.name === name);
       const toolDefinition = listed && { name: listed.name, description: listed.description, inputSchema: listed.inputSchema, annotations: listed.annotations };
-      ({ nonces } = opts.gate.check({ tool: name as string, arguments: args, requires: gated.requires, approvals, toolDefinition, payment: meta.payment, terms: await gated.terms?.(args) }));
+      // A journaled call approved over a preview carries it back; the approval's digest covers it (J§7.1).
+      const preview = (((req.params?._meta as Record<string, unknown> | undefined)?.["hatp/journal"] ?? {}) as { preview?: Preview }).preview;
+      ({ nonces } = opts.gate.check({ tool: name as string, arguments: args, requires: gated.requires, approvals, toolDefinition, payment: meta.payment, terms: await gated.terms?.(args), ...(preview ? { preview } : {}) }));
       if (nonces.some((n) => running.has(n))) throw new HatpError("APPROVAL_INVALID", "this approval is being used by another call");
     } catch (e) {
       if (e instanceof HatpError) throw toMcpError(e, e.code === "APPROVAL_REQUIRED" ? { requires: gated.requires } : {});

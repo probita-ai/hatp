@@ -280,11 +280,23 @@ Shipped in 0.3.2: the Journal end to end over MCP, with an unmodified agent.
 
 Upgrading from 0.3.1? See [the upgrade notes](sdk/README.md#upgrading-to-032).
 
+Shipped in 0.3.3: the rest of the 0.3.x plan.
+
+- **A conformance suite** (#64, [spec/conformance.md](spec/conformance.md)): vectors for canonical JSON, digests, signatures and whole records, valid and planted, that any implementation can load. `checkParticipant` and `checkJournalServer` send real requests to your own server and report each rule. A journal server that passes has its undo listed as exercised, ready for `exercisedUndo`.
+- **Effect previews** (#62): before a human approves a call, the tool server shows a signed dry run of what it will change, labelled `exact` or `predicted`. The approval covers it, the call is refused if the record moved since, and the Run Record notes where the result differs.
+- **Erasure** (#112): with `seal`, the Recorder chains salted digests of arguments, effects, approvals and previews, and keeps the values in a vault. `recorder.erase()` deletes them and the record still verifies. A coordinator with `seal` does the same for Plan arguments, and each participant sees only its own.
+- **Key rotation** (#115): `rotateSigner` retires a key; retired keys verify what they signed before, revoked keys nothing.
+- **More than one final step** (#63): `allowMultipleFinal`, with the approver shown which steps could end half done.
+- **Inferred dependencies** (#61): a call that uses an identifier an earlier call returned is linked to it, marked `inferred`, and a reviewer can confirm the link.
+- **Caps and reversals** (#124): `creditReturned` lets a `perPeriod` cap count what a reversal gave back.
+
+Upgrading from 0.3.2? See [the upgrade notes](sdk/README.md#upgrading-to-033).
+
 Next:
 
-- **0.3.x:** a conformance suite, effect previews, key rotation, and erasure that keeps hash chains intact. Live calls and the A2A binding follow in v0.4. See spec [§11](spec/hatp-v0.1.md).
+- **0.3.x:** previews in transaction Plans. Live calls and the A2A binding follow in v0.4. See spec [§11](spec/hatp-v0.1.md).
 
-## Status and known gaps (0.3.2)
+## Status and known gaps (0.3.3)
 
 - A coordinator recovers from its decision log (`recover`, `readFileLog`), and a gateway from its `stateLog` (`recover`, `readGatewayLog`). An ask waiting through an MCP task does not survive a gateway restart: the task stays `working` until the requester gives up at `decideBy`. Without `pending`, a gateway holds `prepare` open, and a restart drops it: the coordinator's `prepare` fails and the transaction aborts.
 - A deferred vote that was still open at a restart is asked again from the start. A human who clicked while the gateway was down has to decide again.
@@ -293,4 +305,6 @@ Next:
 - A Recorder recovers from its log (`recover`, `readRecorderLog`), and still reports reversals that ended before the crash. A reversal that was still waiting for approval at a crash is abandoned: nothing was compensated, and it has to be asked for again.
 - The Recorder proxy forwards tools only. An agent that also needs a server's resources or prompts has to reach them some other way, which skips the journal for them. It doesn't pass on cancellation: a call the agent cancels still runs, and is journaled.
 - A tool server keeps compensation tokens, and the record that makes a repeated call safe, in `journalState`. Since 0.3.1 that can be durable (`JournalFileStore`), so a restart neither loses the undo nor runs a repeated call twice. Without a store it stays in memory. A server running as several replicas needs one shared store, which the file store isn't (spec J§14, open issue 9).
+- Erasure needs the values in one place to delete them. `DirectoryVault` is a directory on one machine. A Recorder's log and a coordinator's log hold only seals, but a Transaction Record a coordinator rebuilds from its log carries no disclosures. `callDigest` is unsalted, so whoever guesses a call's exact arguments can confirm the guess (J§6.5).
+- A tool server keeps the previews it issued in memory. After a restart, a call approved over an earlier preview is refused with `PREVIEW_STALE` and has to be approved again.
 - The bare npm name `hatp` is taken by an unrelated package; this SDK is published as `hatp-protocol`.
