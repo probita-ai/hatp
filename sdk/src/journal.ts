@@ -40,6 +40,8 @@ export interface JournalMeta {
   entryId: string;
   seq: number;
   recorder: string;
+  /** The participant's own preview the call was approved over (J§7.1): it refuses the call if the preview went stale. */
+  preview?: Preview;
 }
 
 export interface Effect {
@@ -49,6 +51,83 @@ export interface Effect {
   /** via ui only: fingerprint of the record right before the call (J§4.1). */
   before?: string;
   uses?: string[];
+  /**
+   * The fields the call sets, and their values, so a preview and the result can be compared field by field
+   * (J§7.1). Written by the participant from the actual change, as `summary` is.
+   */
+  after?: Record<string, unknown>;
+  /**
+   * In a preview: JSON Pointers into this effect for what the server fills in itself (`/resource` of a record it
+   * creates, `/after/id`, `/after/createdAt`). Skipped when the preview is compared with the result; the result
+   * still records the values the server wrote.
+   */
+  serverSet?: string[];
+}
+
+/** How far a preview can be trusted (J§7.1). Part of what the approver sees and what the approval binds. */
+export type PreviewCertainty = "exact" | "predicted" | "none";
+
+/**
+ * A participant's signed dry run of one exact call (J§7.1): what it would change, read without changing anything.
+ * Bound to the call (`callDigest`), to the record's version it read (`ifVersion`), and to the caller that asked.
+ */
+export interface Preview {
+  type: "hatp.preview";
+  previewId: string;
+  runId: string;
+  entryId: string;
+  callDigest: string;
+  /** `exact`: the call will do this. `predicted`: it should; the result may differ. `none`: nothing to show. */
+  certainty: PreviewCertainty;
+  /** What the call would change. Absent for certainty `none`. */
+  effect?: Effect;
+  /** The version of `effect.resource` the preview read. The call is refused with PREVIEW_STALE if it has moved. */
+  ifVersion?: string;
+  issuedAt: string;
+  expiresAt: string;
+  issuer: string;
+  signature?: Signature;
+}
+
+/** `hatp/journal/preview` (J§10.5): the call the Recorder is about to ask approval for. */
+export interface PreviewRequest {
+  runId: string;
+  entryId: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+}
+
+/** Where a call's effect differs from the preview it was approved over (J§7.1): JSON Pointers into the effect. */
+export interface Deviation {
+  fields: string[];
+}
+
+const flatten = (v: unknown, at: string, out: Map<string, unknown>) => {
+  if (v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length) {
+    for (const [k, x] of Object.entries(v)) flatten(x, `${at}/${k.replace(/~/g, "~0").replace(/\//g, "~1")}`, out);
+  } else out.set(at, v);
+  return out;
+};
+
+/**
+ * Compares the effect a call had with the preview it was approved over (J§7.1): `resource` and each field of
+ * `after`, skipping what the preview marks `serverSet`. `summary` is prose and `version` differs by nature, so
+ * neither is compared. Undefined when they agree, or when the preview showed nothing (`none`).
+ */
+export function previewDeviation(preview: Preview, observed: Effect | undefined): Deviation | undefined {
+  if (preview.certainty === "none" || !preview.effect) return undefined;
+  const skip = preview.effect.serverSet ?? [];
+  const skipped = (at: string) => skip.some((p) => at === p || at.startsWith(`${p}/`));
+  const shape = (e: Effect | undefined) => flatten({ resource: e?.resource, after: e?.after }, "", new Map());
+  const want = shape(preview.effect);
+  const got = shape(observed);
+  const fields: string[] = [];
+  for (const at of new Set([...want.keys(), ...got.keys()])) {
+    if (skipped(at)) continue;
+    const a = want.get(at), b = got.get(at);
+    if (JSON.stringify(a) !== JSON.stringify(b) && !(a === undefined && b === undefined)) fields.push(at);
+  }
+  return fields.length ? { fields: fields.sort() } : undefined;
 }
 
 /** A participant's receipt for a journaled call (J§5.2): `callDigest` in place of `planDigest`. */
@@ -119,6 +198,11 @@ export interface JournalServer {
   call(req: { tool: string; arguments: Record<string, unknown>; journal: JournalMeta; approvals?: ActionApproval[] }): Promise<{ result: unknown; journal?: JournalResult }>;
   /** Optional (J§8.3). Without it, an entry is assumed undoable until `undoBy`, and conflicts surface at compensation. */
   check?(req: JournalCheckRequest): Promise<JournalCheckResult>;
+  /**
+   * Optional (J§7.1): a signed dry run of the call, changing nothing. The Recorder asks for one before it asks a
+   * human to approve a call, and shows it in the ask. Throw (NOT_SUPPORTED) for a tool that has none.
+   */
+  preview?(req: PreviewRequest): Promise<Preview>;
   /** Reverses one entry. Throws `HatpError` (`UNDO_CONFLICT`, `UNDO_WINDOW_CLOSED`, …) when it can't, changing nothing. */
   compensate?(req: JournalCompensateRequest): Promise<{ receipt: Receipt }>;
 }
@@ -280,6 +364,10 @@ export interface JournalEntry {
   receipt?: JournalReceipt;
   /** The Approvals a call ran under (J§7), when the policy asked for one. */
   approvals?: ActionApproval[];
+  /** The participant's preview the approval covered (J§7.1). */
+  preview?: Preview;
+  /** Where the effect differs from `preview`, by the Recorder's comparison (J§7.1). Never fixed automatically. */
+  deviation?: Deviation;
   intake?: { unresolved: true; problems: string[] };
   recordedAt: string;
   prevHash: string;
@@ -400,6 +488,8 @@ export interface ResolvedEvent {
   compensationToken?: string;
   effect?: Effect;
   receipt?: JournalReceipt;
+  /** Where the resolved effect differs from the entry's approved preview (J§7.1). */
+  deviation?: Deviation;
   intake?: { unresolved: true; problems: string[] };
   at: string;
   prevHash: string;
@@ -450,6 +540,20 @@ export function executeReceipt(signer: Signer, c: { runId: string; entryId: stri
   return signObject<JournalReceipt>({ type: "hatp.receipt", txnId: c.runId, branchId: c.entryId, callDigest: c.callDigest, phase: "execute", outcome: c.outcome ?? "done", issuedAt: c.issuedAt ?? new Date().toISOString(), issuer: signer.id }, signer);
 }
 
+/**
+ * For a journal participant: a signed preview of one call (J§7.1). `ifVersion` is the version of the record it
+ * read; keep it, with the caller that asked, so the call itself can be refused with PREVIEW_STALE if it moved.
+ */
+export function signPreview(signer: Signer, c: PreviewRequest & { certainty: PreviewCertainty; effect?: Effect; ifVersion?: string; ttlSeconds?: number; now?: number }): Preview {
+  const t = c.now ?? Date.now();
+  return signObject<Preview>({
+    type: "hatp.preview", previewId: `pvw_${newTxnId().slice(4)}`, runId: c.runId, entryId: c.entryId,
+    callDigest: callDigest({ runId: c.runId, entryId: c.entryId, tool: c.tool, arguments: c.arguments }),
+    certainty: c.certainty, ...(c.certainty !== "none" && c.effect ? { effect: c.effect } : {}), ...(c.ifVersion !== undefined ? { ifVersion: c.ifVersion } : {}),
+    issuedAt: new Date(t).toISOString(), expiresAt: new Date(t + (c.ttlSeconds ?? 7200) * 1000).toISOString(), issuer: signer.id,
+  }, signer);
+}
+
 /** Whether a key may sign for an issuer: key ids are namespaced `<issuer>#…`, as in the MCP binding (§9). */
 const keyOwnedBy = (kid: string | undefined, issuer: string) => !!kid && kid.startsWith(`${issuer}#`);
 
@@ -477,6 +581,8 @@ export interface RunReview {
   notRun: ReviewItem[];
   /** Calls that got no answer (J§5.4): they may or may not have taken effect. */
   inDoubt: ReviewItem[];
+  /** Calls whose effect differs from the preview they were approved over (J§7.1). Also listed where they belong. */
+  deviated: ReviewItem[];
 }
 
 /** A reminder that an undo window will close soon, while the run is unreviewed (J§6.3). */
@@ -501,6 +607,8 @@ export interface CallIntent {
   arguments: Record<string, unknown>;
   callDigest: string;
   approvals?: ActionApproval[];
+  /** The preview the approval covered, sent with the call so the participant can refuse it if stale (J§7.1). */
+  preview?: Preview;
   /** What the spending caps counted for this call (J§7). */
   amount?: Money;
   at: string;
@@ -590,6 +698,11 @@ export interface RecorderOptions {
   /** Review timing (J§6.3). Without it, no reminders are sent. */
   review?: { remindBeforeSeconds: number; escalateBeforeSeconds?: number };
   onReminder?: (r: Reminder) => void;
+  /**
+   * A call's effect differs from the preview it was approved over (J§7.1). Nothing is fixed automatically: tell the
+   * approver and the principal, who may reverse it through the Journal with fresh consent.
+   */
+  onDeviation?: (d: { runId: string; entry: JournalEntry; deviation: Deviation }) => void;
   /**
    * Whether an agent's memory passes through the Recorder, as the agent host or organisation declares it (J§8.2):
    * `recorded` when the agent remembers only through tool servers behind the Recorder, so its recalls are entries.
@@ -696,7 +809,7 @@ type Forwarded =
 
 /** An entry as it reads once its resolution, if any, is applied (J§5.4), and confirmations of its links (J§6.1). */
 export function resolvedEntry(e: JournalEntry, r: ResolvedEvent | undefined, confirmed?: Map<string, ConfirmedEvent>): JournalEntry {
-  const out = r ? { ...e, outcome: r.outcome, reason: undefined, undo: r.undo, compensationToken: r.compensationToken, effect: r.effect, receipt: r.receipt ?? e.receipt, intake: r.intake } : e;
+  const out = r ? { ...e, outcome: r.outcome, reason: undefined, undo: r.undo, compensationToken: r.compensationToken, effect: r.effect, receipt: r.receipt ?? e.receipt, deviation: r.deviation, intake: r.intake } : e;
   if (!confirmed?.size) return out;
   return { ...out, dependsOn: out.dependsOn.map((l) => {
     const c = l.source === "inferred" ? confirmed.get(l.entryId) : undefined;
@@ -913,7 +1026,7 @@ export function createRecorder(opts: RecorderOptions) {
   async function forward(server: JournalServer, i: CallIntent, unanswered = false): Promise<Forwarded> {
     const retries = server.undo ? (opts.inDoubt?.retries ?? 2) : 0;
     const timeoutMs = opts.inDoubt?.timeoutMs ?? 120_000;
-    const req = { tool: i.tool, arguments: i.arguments, journal: { runId: i.runId, entryId: i.entryId, seq: i.seq, recorder: opts.id }, approvals: i.approvals };
+    const req = { tool: i.tool, arguments: i.arguments, journal: { runId: i.runId, entryId: i.entryId, seq: i.seq, recorder: opts.id, ...(i.preview ? { preview: i.preview } : {}) }, approvals: i.approvals };
     let lost: Error | undefined;
     for (let attempt = 0; ; attempt++) {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1023,7 +1136,7 @@ export function createRecorder(opts: RecorderOptions) {
   function settle(run: RunState, i: CallIntent, f: Forwarded, uses?: string[], late = false): { entry: JournalEntry; result?: unknown; error?: unknown } {
     if (f.kind === "refused") {
       // An HATP error is the participant's answer that it did not perform the call.
-      const entry = append(run, { ...base(run, i), outcome: "not-run", reason: `refused by ${i.participant}: ${f.error.message}`, dependsOn: [], approvals: i.approvals, recordedAt: iso(), prevHash: run.last } satisfies JournalEntry);
+      const entry = append(run, { ...base(run, i), outcome: "not-run", reason: `refused by ${i.participant}: ${f.error.message}`, dependsOn: [], approvals: i.approvals, preview: i.preview, recordedAt: iso(), prevHash: run.last } satisfies JournalEntry);
       return { entry, error: f.error };
     }
     if (f.kind === "in-doubt") {
@@ -1031,7 +1144,7 @@ export function createRecorder(opts: RecorderOptions) {
       const receipt = signObject<JournalReceipt>({ type: "hatp.receipt", txnId: i.runId, branchId: i.entryId, callDigest: i.callDigest, phase: "execute", outcome: "in-doubt", issuedAt: iso(), issuer: opts.id }, opts.signer);
       const entry = append(run, {
         ...base(run, i), outcome: "in-doubt", reason: `${f.why}; whether it took effect is unknown`,
-        dependsOn: links, undo: { kind: "unknown" }, receipt, approvals: i.approvals,
+        dependsOn: links, undo: { kind: "unknown" }, receipt, approvals: i.approvals, preview: i.preview,
         intake: problems.length ? { unresolved: true as const, problems } : undefined, recordedAt: iso(), prevHash: run.last,
       } satisfies JournalEntry);
       run.intents.set(i.entryId, i);
@@ -1041,11 +1154,14 @@ export function createRecorder(opts: RecorderOptions) {
     const r = interpret(server, i, f.journal, late);
     const { links, problems } = linksFor(run, r.effect, uses, i.arguments);
     const all = [...problems, ...r.problems];
+    const deviation = i.preview ? previewDeviation(i.preview, r.effect) : undefined;
     const entry = append(run, {
       ...base(run, i), dependsOn: links, undo: r.undo, compensationToken: r.compensationToken, effect: r.effect, receipt: r.receipt, approvals: i.approvals,
+      preview: i.preview, deviation,
       intake: all.length ? { unresolved: true as const, problems: all } : undefined,
       recordedAt: iso(), prevHash: run.last,
     } satisfies JournalEntry);
+    if (deviation) opts.onDeviation?.({ runId: run.header.runId, entry, deviation });
     if (r.undo.kind === "compensate" && !r.effect?.version) unversioned.add(`${i.participant}#${i.tool}`);
     noteIds(run, i.entryId, f.result, r.effect);
     remind(run, entry);
@@ -1055,6 +1171,21 @@ export function createRecorder(opts: RecorderOptions) {
   const usable = (run: RunState) => {
     if (run.broken) throw new HatpError("INVALID_STATE", run.broken);
   };
+
+  /**
+   * The participant's preview of a call, if it offers one and it checks out (J§7.1): signed by the participant with
+   * its own key, for exactly this call, and not expired. Anything else is left out of the ask, never shown.
+   */
+  async function previewOf(server: JournalServer, req: PreviewRequest, digest: string): Promise<Preview | undefined> {
+    if (!server.preview) return undefined;
+    let p: Preview;
+    try {
+      p = await server.preview(req);
+    } catch {
+      return undefined;
+    }
+    return previewProblem(p, { participant: server.id, callDigest: digest, runId: req.runId, entryId: req.entryId, keyring: opts.keyring, now: now() }) ? undefined : p;
+  }
 
   async function record(run: RunState, c: { participant: string; tool: string; arguments: Record<string, unknown>; uses?: string[]; purpose?: string }) {
     usable(run);
@@ -1069,19 +1200,22 @@ export function createRecorder(opts: RecorderOptions) {
     // Autonomy (J§7): allow, ask for this exact call, or block. A call that doesn't run is still journaled.
     let approvals: ActionApproval[] | undefined;
     let verdict: AutonomyVerdict | undefined;
+    let preview: Preview | undefined;
     if (policy) {
       verdict = classify(run, server, c);
       const refuse = (reason: string, err: HatpError) => {
         const entry = append(run, {
           type: "hatp.journal.entry", runId, entryId, seq, agent: run.header.agent, onBehalfOf: run.header.onBehalfOf,
           participant: c.participant, tool: c.tool, callDigest: digest, arguments: opts.keepArguments === false ? undefined : c.arguments,
-          outcome: "not-run", reason, dependsOn: [], recordedAt: iso(), prevHash: run.last,
+          outcome: "not-run", reason, dependsOn: [], preview, recordedAt: iso(), prevHash: run.last,
         } satisfies JournalEntry);
         throw Object.assign(err, { entry });
       };
       if (verdict.decision === "block") refuse(`blocked by policy (${verdict.basis})`, new HatpError("UNDO_POLICY_BLOCKED", `${c.tool} on ${c.participant} is blocked by policy`));
       if (verdict.decision === "ask") {
-        const action = { type: "mcp.tools/call" as const, server: c.participant, tool: c.tool, arguments: c.arguments };
+        // A preview, when the participant offers one, goes in the action: the approver sees it, and the approval binds it (J§7.1).
+        preview = await previewOf(server, { runId, entryId, tool: c.tool, arguments: c.arguments }, digest);
+        const action = { type: "mcp.tools/call" as const, server: c.participant, tool: c.tool, arguments: c.arguments, ...(preview ? { preview } : {}) };
         const from = server.amountFrom?.[c.tool];
         const why = verdict.raisedBy ? `${verdict.basis}; ${verdict.raisedBy}` : verdict.basis;
         try {
@@ -1100,7 +1234,7 @@ export function createRecorder(opts: RecorderOptions) {
     }
 
     // The intent is logged before the call leaves (J§6.4): after a crash, the Recorder knows it may have run.
-    const intent: CallIntent = { runId, entryId, seq, participant: c.participant, tool: c.tool, arguments: c.arguments, callDigest: digest, approvals, amount: verdict?.amount, at: iso() };
+    const intent: CallIntent = { runId, entryId, seq, participant: c.participant, tool: c.tool, arguments: c.arguments, callDigest: digest, approvals, ...(preview ? { preview } : {}), amount: verdict?.amount, at: iso() };
     log({ kind: "intent", intent });
     count(run, intent);
     const f = await forward(server, intent);
@@ -1134,14 +1268,16 @@ export function createRecorder(opts: RecorderOptions) {
     const f = await forward(server, intent, true);
     if (f.kind !== "answered") return { state: "in-doubt", entry: view(run, e), reason: f.kind === "in-doubt" ? f.why : message(f.error) };
     const r = interpret(server, intent, f.journal, true);
+    const deviation = intent.preview ? previewDeviation(intent.preview, r.effect) : undefined;
     const event = append(run, {
-      type: "resolved", entryId, outcome: "done", undo: r.undo, compensationToken: r.compensationToken, effect: r.effect, receipt: r.receipt,
+      type: "resolved", entryId, outcome: "done", undo: r.undo, compensationToken: r.compensationToken, effect: r.effect, receipt: r.receipt, deviation,
       intake: r.problems.length ? { unresolved: true as const, problems: r.problems } : undefined, at: iso(), prevHash: run.last,
     } satisfies ResolvedEvent);
     if (r.undo.kind === "compensate" && !r.effect?.version) unversioned.add(`${e.participant}#${e.tool}`);
     noteIds(run, entryId, f.result, r.effect);
     run.intents.delete(entryId);
     const entry = view(run, e);
+    if (deviation) opts.onDeviation?.({ runId: run.header.runId, entry, deviation });
     // Nobody has seen this entry as reversible yet: tell the principal now, not only before the window closes.
     if (opts.review && opts.onReminder && entry.undo?.kind === "compensate" && entry.undo.undoBy && !entry.intake && Date.parse(entry.undo.undoBy) > now()) sendReminder(run, entry, "principal", "resolved");
     remind(run, entry, event.at);
@@ -1561,11 +1697,12 @@ export function createRecorder(opts: RecorderOptions) {
     review(runId: string): RunReview {
       const run = runOf(runId);
       const t = now();
-      const out: RunReview = { runId, generatedAt: iso(t), reversible: [], closed: [], irreversible: [], unresolved: [], notRun: [], inDoubt: [] };
+      const out: RunReview = { runId, generatedAt: iso(t), reversible: [], closed: [], irreversible: [], unresolved: [], notRun: [], inDoubt: [], deviated: [] };
       const ack = [...run.events].reverse().find((e) => e.type === "reviewed");
       if (ack?.type === "reviewed") out.reviewed = { by: ack.by, at: ack.at };
       for (const e of viewed(run)) {
         const item = itemOf(e);
+        if (e.deviation) out.deviated.push({ ...item, reason: `differs from the approved ${e.preview?.certainty} preview at ${e.deviation.fields.join(", ")}` });
         if (e.outcome === "not-run") out.notRun.push({ ...item, reason: e.reason });
         else if (e.intake) out.unresolved.push({ ...item, reason: e.intake.problems.join("; ") });
         else if (e.outcome === "in-doubt") out.inDoubt.push({ ...item, reason: e.reason });
@@ -1695,6 +1832,18 @@ export function createRecorder(opts: RecorderOptions) {
 
 export type Recorder = ReturnType<typeof createRecorder>;
 
+/** Why a preview can't be shown or trusted for a call, or undefined (J§7.1). */
+export function previewProblem(p: Preview, c: { participant: string; callDigest: string; runId?: string; entryId?: string; keyring?: KeyRing; now?: number }): string | undefined {
+  if (!p || p.type !== "hatp.preview") return "not a preview";
+  if (p.certainty !== "exact" && p.certainty !== "predicted" && p.certainty !== "none") return `certainty ${String(p.certainty)} is not exact, predicted or none`;
+  if (p.certainty !== "none" && !p.effect?.summary) return "a preview other than none needs an effect with a summary";
+  if (p.issuer !== c.participant) return `issued by ${p.issuer}, not ${c.participant}`;
+  if (!keyOwnedBy(p.signature?.kid, p.issuer) || !c.keyring?.verify(p)) return "the participant's signature does not verify";
+  if (p.callDigest !== c.callDigest || (c.runId !== undefined && p.runId !== c.runId) || (c.entryId !== undefined && p.entryId !== c.entryId)) return "it is for another call";
+  if (c.now !== undefined && !(Date.parse(p.expiresAt) > c.now)) return "it has expired";
+  return undefined;
+}
+
 /**
  * Offline check of a Run Record (J§6.2): the Recorder's signature, gap-free `seq`, one unbroken hash chain over
  * entries and events, call digests, participant receipts, and dependency links. `keyring` holds participants'
@@ -1738,6 +1887,21 @@ export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; key
     else if (!keyOwnedBy(r.signature?.kid, r.issuer) || !o.keyring.verify(r)) problems.push(`${where}: participant receipt does not verify`);
   };
 
+  // A preview (J§7.1): the participant's, for this call. The recorded deviation is what comparing it gives.
+  const previewChecks = (e: JournalEntry, effect: Effect | undefined, deviation: Deviation | undefined, where: string) => {
+    if (!e.preview) {
+      if (deviation) problems.push(`${where}: a deviation without a preview`);
+      return;
+    }
+    const problem = previewProblem(e.preview, { participant: e.participant, callDigest: e.callDigest, runId: e.runId, entryId: e.entryId, keyring: o.keyring });
+    if (problem) problems.push(`${where}: preview ${problem}`);
+    if (e.outcome === "not-run" || e.outcome === "in-doubt") {
+      if (deviation) problems.push(`${where}: a deviation for a call with no effect`);
+      return;
+    }
+    if (JSON.stringify(previewDeviation(e.preview, effect)) !== JSON.stringify(deviation)) problems.push(`${where}: the deviation doesn't match the preview and the effect`);
+  };
+
   // 3. Each entry: its call digest, its receipt, its links.
   const seen = new Set<string>();
   for (const e of record.entries) {
@@ -1747,6 +1911,7 @@ export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; key
       // Held by the policy: it never reached a participant, so it may carry nothing that claims it ran.
       if (r || e.undo || e.compensationToken || e.effect) problems.push(`entry ${e.entryId}: not-run, but carries a receipt or undo information`);
       if (!e.reason) problems.push(`entry ${e.entryId}: not-run without a reason`);
+      previewChecks(e, undefined, e.deviation, `entry ${e.entryId}`);
       seen.add(e.entryId);
       continue;
     }
@@ -1768,6 +1933,7 @@ export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; key
       else if (!keyOwnedBy(r.signature?.kid, r.issuer) || !o.keyring.verify(r)) problems.push(`entry ${e.entryId}: participant receipt does not verify`);
     }
     if (!e.intake) for (const l of e.dependsOn) if (!seen.has(l.entryId)) problems.push(`entry ${e.entryId}: depends on ${l.entryId}, which is not an earlier entry`);
+    previewChecks(e, e.effect, e.deviation, `entry ${e.entryId}`);
     seen.add(e.entryId);
   }
 
@@ -1787,6 +1953,9 @@ export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; key
       if (ev.undo?.kind !== "unknown") problems.push(`${where}: undo ${ev.undo?.kind} needs the participant's receipt`);
       if (!recorderKey || !verifyObject(ev.receipt, recorderKey) || ev.receipt.callDigest !== e.callDigest) problems.push(`${where}: the Recorder's receipt does not verify`);
     } else participantReceipt(e, ev.receipt, where);
+    if (e.preview) {
+      if (JSON.stringify(previewDeviation(e.preview, ev.effect)) !== JSON.stringify(ev.deviation)) problems.push(`${where}: the deviation doesn't match the preview and the effect`);
+    } else if (ev.deviation) problems.push(`${where}: a deviation without a preview`);
   }
 
   // 5. Confirmations (J§6.1): of an inferred link the entry carries, by a human, after the entry, once.

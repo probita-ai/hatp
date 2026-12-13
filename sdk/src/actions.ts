@@ -7,6 +7,7 @@ import { parseHumanAddress } from "./directory.ts";
 import { HatpError } from "./types.ts";
 import type { Assurance, HumanCard, Jwk, Money, Signature, WebAuthnAssertion } from "./types.ts";
 import { passkeysOf, verifyAssertion } from "./webauthn.ts";
+import type { Preview } from "./journal.ts";
 
 /** The extension identifier, in capabilities and in `_meta` (SEP §2, §6). */
 export const HUMAN_GATEWAY_EXTENSION = "ai.probita/human-gateway";
@@ -33,6 +34,11 @@ export interface Action {
   /** Digest of the tool's definition, binding the approval to the version the human was shown. */
   toolDigest?: string;
   payment?: Payment;
+  /**
+   * The participant's signed dry run of this call (J§7.1), shown to the approver. The approval binds it: the
+   * digest covers it, certainty label included.
+   */
+  preview?: Preview;
 }
 
 /** A requirement as a gated tool states it: `amountFrom` says where the amount is (SEP §6, §6.1). */
@@ -181,6 +187,8 @@ export interface GateCheck {
   payment?: Payment;
   /** What the server will charge for this call, for a paid tool. */
   terms?: PaymentTerms;
+  /** The preview the call carries back (J§7.1), when it was approved over one: the approval's digest covers it. */
+  preview?: Preview;
 }
 
 const fail = (code: "APPROVAL_REQUIRED" | "APPROVAL_INVALID", message: string) => new HatpError(code, message);
@@ -205,8 +213,9 @@ export function createApprovalGate(opts: ApprovalGateOptions) {
         if (problem) throw fail("APPROVAL_INVALID", `${c.tool}: ${problem}`);
       }
       const base: Action = { type: "mcp.tools/call", server: opts.serverId, tool: c.tool, arguments: c.arguments, ...(c.payment ? { payment: c.payment } : {}) };
-      const digests = new Set([actionDigest(base)]);
-      if (c.toolDefinition) digests.add(actionDigest({ ...base, toolDigest: toolDigest(c.toolDefinition) }));
+      const bases = c.preview ? [base, { ...base, preview: c.preview }] : [base];
+      const digests = new Set(bases.map((b) => actionDigest(b)));
+      if (c.toolDefinition) for (const b of bases) digests.add(actionDigest({ ...b, toolDigest: toolDigest(c.toolDefinition) }));
 
       sweep();
       const required = parseHumanAddress(c.requires.address).quorum?.required ?? 1;

@@ -394,8 +394,37 @@
         "resource": { "type": "string" },
         "version": { "type": "string" },
         "before": { "type": "string", "description": "via: ui only: fingerprint of the record right before the call (J§4.1)." },
-        "uses": { "type": "array", "items": { "type": "string" } }
+        "uses": { "type": "array", "items": { "type": "string" } },
+        "after": { "type": "object", "description": "The fields the call sets and their values, so a preview and the result can be compared (J§7.1)." },
+        "serverSet": { "type": "array", "items": { "type": "string" }, "description": "In a preview: JSON Pointers into this effect that the server fills in itself, skipped when comparing (J§7.1)." }
       }
+    },
+    "Preview": {
+      "description": "A participant's signed dry run of one exact call (J§7.1). Changes nothing.",
+      "type": "object",
+      "required": ["type", "previewId", "runId", "entryId", "callDigest", "certainty", "issuedAt", "expiresAt", "issuer", "signature"],
+      "properties": {
+        "type": { "const": "hatp.preview" },
+        "previewId": { "type": "string" },
+        "runId": { "type": "string" },
+        "entryId": { "type": "string" },
+        "callDigest": { "$ref": "#/$defs/Digest" },
+        "certainty": { "enum": ["exact", "predicted", "none"] },
+        "effect": { "$ref": "#/$defs/Effect" },
+        "ifVersion": { "type": "string", "description": "The version of effect.resource the preview read. The call is refused with PREVIEW_STALE if it moved." },
+        "issuedAt": { "$ref": "#/$defs/Timestamp" },
+        "expiresAt": { "$ref": "#/$defs/Timestamp" },
+        "issuer": { "type": "string" },
+        "signature": { "$ref": "#/$defs/Signature" }
+      },
+      "if": { "properties": { "certainty": { "enum": ["exact", "predicted"] } } },
+      "then": { "required": ["effect"] }
+    },
+    "Deviation": {
+      "description": "Where a call's effect differs from the preview it was approved over: JSON Pointers into the effect (J§7.1).",
+      "type": "object",
+      "required": ["fields"],
+      "properties": { "fields": { "type": "array", "minItems": 1, "items": { "type": "string" } } }
     },
     "ReversalEffect": {
       "description": "What a reversal actually did, in a compensate receipt's detail.effect (J§10.4).",
@@ -457,6 +486,8 @@
         "effect": { "$ref": "#/$defs/Effect" },
         "receipt": { "$ref": "#/$defs/Receipt" },
         "approvals": { "type": "array", "items": { "type": "object", "required": ["type"], "properties": { "type": { "const": "hatp.approval" } } } },
+        "preview": { "$ref": "#/$defs/Preview", "description": "The participant's preview the approval covered (J§7.1)." },
+        "deviation": { "$ref": "#/$defs/Deviation" },
         "txnId": { "type": "string", "description": "For a branch recorded after a transaction commits (J§9)." },
         "intake": {
           "type": "object",
@@ -511,6 +542,7 @@
         "compensationToken": { "type": "string" },
         "effect": { "$ref": "#/$defs/Effect" },
         "receipt": { "$ref": "#/$defs/Receipt" },
+        "deviation": { "$ref": "#/$defs/Deviation", "description": "resolved: where the effect differs from the entry's approved preview (J§7.1)." },
         "intake": { "type": "object", "required": ["unresolved", "problems"], "properties": { "unresolved": { "const": true }, "problems": { "type": "array", "minItems": 1, "items": { "type": "string" } } } }
       },
       "allOf": [

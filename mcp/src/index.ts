@@ -22,7 +22,7 @@ export interface HatpCapability {
   version: "0.1" | "0.3";
   roles: ("participant" | "human-gateway" | "directory" | "locks" | "journal" | "recorder")[];
   /** `tier` describes the operation inside a transaction; `undo` and `amountFrom` describe direct calls (J§4). */
-  operations?: Record<string, { tier?: Tier; maxLeaseSeconds?: number; maxHoldSeconds?: number; undo?: UndoDeclaration; amountFrom?: string }>;
+  operations?: Record<string, { tier?: Tier; maxLeaseSeconds?: number; maxHoldSeconds?: number; undo?: UndoDeclaration; amountFrom?: string; preview?: boolean }>;
   /** Each kid MUST start with the participant's URI followed by "#". */
   keys: Jwk[];
 }

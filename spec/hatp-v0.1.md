@@ -764,6 +764,7 @@ JSON-RPC errors use code `-32050` with `data.hatpCode`:
 | `UNDO_POLICY_BLOCKED` | The Recorder's autonomy policy blocks this call |
 | `OUTCOME_UNKNOWN` | A journal participant can't tell whether a call or compensation took effect, since it was running when the participant stopped. The only code that doesn't mean "not performed" |
 | `RUN_UNKNOWN` | No such run, or the caller may not see it |
+| `PREVIEW_STALE` | A call approved over a preview no longer matches it: the record moved, or the preview was used, expired or isn't the caller's. Nothing was done ([Journal](hatp-journal.md) J§7.1) |
 
 ### 10.2 Threats and mitigations
 

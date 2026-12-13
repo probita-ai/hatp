@@ -108,6 +108,7 @@ A participant declares, per operation, what happens when the tool is called **di
 | `undo.cost` | What a reversal costs, for example a cancellation fee. |
 | `amountFrom` | For an operation that moves money: where the call's amount is. A JSON Pointer into the call's arguments (`"/amount"`), or `"payment"` for the `payment.maxAmount` a paid call carries (SEP §6.1). The spending caps in J§7 count it. |
 | `undo.reason` | For `none`: why the effect cannot be undone. For `via: "ui"`: which feature of the app reverses it. |
+| `preview` | `true` when the participant offers a dry run of the operation (`hatp/journal/preview`, J§7.1). |
 | `undo.via` | `api` (default): the participant reverses the effect through an API call. `ui`: it reverses the effect by operating the app's user interface, as a computer-use tool does for apps with no API (J§4.1). |
 
 Rules:
@@ -246,7 +247,7 @@ A call can time out, or lose its connection, after the participant has performed
   - `in-doubt`: no answer came (J§5.4).
 
   A `not-run` entry has a `reason`, no `undo` and no participant receipt. Every entry keeps its place in `seq`.
-- `approvals` holds the Approvals a call ran under (J§7), when it needed one.
+- `approvals` holds the Approvals a call ran under (J§7), when it needed one. `preview` holds the participant's preview they covered, and `deviation` where the effect differs from it (J§7.1).
 
 **Intake checks.** The Recorder resolves each entry's references when it records it, not later at reversal time:
 
@@ -299,7 +300,7 @@ Anyone holding the record and the public keys can verify offline that:
 
 Undo windows close silently, so the Recorder SHOULD send the principal a review when a run closes: what the agent did, which entries can still be reversed and until when, and which cannot.
 
-The review shows the state when it is read, not when it was sent. Entries in doubt (J§5.4) are listed apart from the rest, since nobody yet knows whether there is anything to undo. Each entry carries its own `undoBy`, fixed when it was recorded, so the review lists reversible entries by `undoBy`, earliest first, each with the time left, and marks entries whose window has closed as closed. It is a countdown to triage, not a log to reconstruct. A review delivered as a message, such as an email, SHOULD link to the live view and state when it was generated.
+The review shows the state when it is read, not when it was sent. Entries whose effect differs from their approved preview (J§7.1) are listed as deviations, as well as where they belong. Entries in doubt (J§5.4) are listed apart from the rest, since nobody yet knows whether there is anything to undo. Each entry carries its own `undoBy`, fixed when it was recorded, so the review lists reversible entries by `undoBy`, earliest first, each with the time left, and marks entries whose window has closed as closed. It is a countdown to triage, not a log to reconstruct. A review delivered as a message, such as an email, SHOULD link to the live view and state when it was generated.
 
 While a run is unreviewed, the Recorder SHOULD send a reminder before each open window closes, not only the earliest. Windows that end around the same time MAY share one reminder. A run that has not closed yet counts as unreviewed, so a long run still gets reminders. The organisation's policy sets the timing:
 
@@ -415,6 +416,28 @@ An operation declared `compensate` whose participant does not return `effect.ver
 - On `reject`, `DEADLINE_EXCEEDED` or any other failure, nothing is forwarded. The Recorder records the entry with `"outcome": "not-run"` and the reason, and returns that reason to the agent as the tool error. A refused call stays in the journal, so a reviewer can see what the agent tried.
 
 A call that is part of a multi-step plan is a transaction (§5) rather than a run of asks, and the coordinator records it as in J§9.
+
+### 7.1 Effect previews
+
+An approver deciding on a call sees its tool and arguments. What it will change is often clearer: "Deal D-881 stage: Proposal → Won" rather than `{ "deal": "D-881", "stage": "Won" }`. A participant MAY offer a **preview**, a dry run of the exact call that changes nothing, in the same `effect` format the Journal records after the call (J§5.2), so an ask and a later reversal read alike.
+
+```json
+{ "type": "hatp.preview", "previewId": "pvw_01JBC5…", "runId": "run_01JBC4…", "entryId": "e4",
+  "callDigest": "sha256:…", "certainty": "exact",
+  "effect": { "summary": "Deal D-881 stage: Proposal → Won", "resource": "crm://acme/deal/D-881",
+              "after": { "stage": "Won" } },
+  "ifVersion": "v12",
+  "issuedAt": "2026-10-31T14:02:00Z", "expiresAt": "2026-10-31T16:02:00Z",
+  "issuer": "mcp://crm.acme.com/hatp", "signature": { … } }
+```
+
+- **A prediction, not a guarantee.** `certainty` is `exact` (the call will do precisely this), `predicted` (it should, and the result may differ), or `none` (the participant can't say, and gives no `effect`). A participant MUST NOT label a preview `exact` unless the call can do nothing else.
+- **Comparable fields.** `effect.after` holds the fields the call sets and their values. `effect.serverSet` lists JSON Pointers into the effect for what the server fills in itself (a new record's `/resource`, `/after/id`, `/after/createdAt`). A participant that offers previews SHOULD also return `after` in the result's `effect`.
+- **The approval binds it.** Under `ask`, the Recorder asks the participant for a preview (`hatp/journal/preview`, J§10.5) and puts it in the action as `preview` (SEP §5.1), so the action digest, and the approval, cover it, its `certainty` included. The gateway shows it as what the participant says the call will do. The Recorder leaves out a preview that isn't the participant's, signed with its own key, for exactly this call (`callDigest`), unexpired: it never shows one it can't check. Calls under `allow` get no preview, since no human sees them first.
+- **Pinned.** A preview is bound to the call, to the caller that asked for it, and to the version of the record it read (`ifVersion`). The Recorder sends it back with the call, in `_meta["hatp/journal"].preview`. The participant answers a repeat as usual (J§5.2) and otherwise checks, before running the call, that it issued the preview to this caller for exactly this call, that it is unexpired and unused, and that the record is still at `ifVersion`. If not, it refuses with `PREVIEW_STALE`, changing nothing. **A refused preview is spent:** it is never accepted again, so a stale snapshot can't be sent a second time. Trying again needs a new call, a fresh preview of the record as it is now, and a fresh approval. A gated participant includes the preview the call carries when it recomputes the approval's digest (SEP §6).
+- **Compared after.** The entry keeps the preview (J§6.1). The Recorder compares the effect the call had with it: `resource` and each field of `after`, skipping `serverSet`. `summary` is prose and `version` differs by nature, so neither is compared. Where they differ, the entry records a `deviation` listing the differing fields; a resolution (J§5.4) records its own. The comparison only skips server-set fields: the result still records the values the server wrote, since a later undo needs them. Anyone with the record can recompute the deviation offline (J§6.2).
+- **Never fixed automatically.** A deviation is reported, not repaired. The Recorder SHOULD tell the approver and the principal at once, and the review lists it (J§6.3). For a `compensate` entry, the way back is an ordinary reversal (J§8), with fresh consent.
+- **Irreversible calls.** A `none` call MAY show a `predicted` preview: requiring `exact` would rule out most effects outside the participant's own data. Its deviation can't be undone, so the gateway SHOULD say, beside the label, that the call can't be reversed if it differs.
 
 The policy belongs to the organisation. An agent MUST NOT be able to change it, and the Recorder SHOULD record the policy's digest in the run header.
 
@@ -607,6 +630,10 @@ When it compensates a journal entry, its signed compensate receipt MUST carry `d
 - `returned` (`Money`), for an operation that moves money (`amountFrom`, J§4): what the reversal actually gave back, after any fee. A participant that can't say leaves it out. It is what a `perPeriod` cap may credit (J§7); `undo.cost` is only what was announced.
 - `summary` follows the rules for `effect.summary` (J§5.2).
 
+### 10.5 `hatp/journal/preview` (participant)
+
+`{ "runId", "entryId", "tool", "arguments" }` → a signed `hatp.preview` (J§7.1). Changes nothing. The participant keeps the preview, the caller that asked for it and the version it read until it expires or is used. OPTIONAL, per operation: a participant that offers it sets `"preview": true` on the operation in its capability (J§4), and answers `NOT_SUPPORTED` for one that doesn't.
+
 ---
 
 ## 11. Errors
@@ -622,6 +649,7 @@ New `hatpCode` values (§10.1):
 | `UNDO_POLICY_BLOCKED` | The Recorder's autonomy policy blocks this call (J§7) |
 | `OUTCOME_UNKNOWN` | The participant can't tell whether the call or compensation took effect: it was running when the participant stopped (J§5.2). The only HATP error that doesn't mean "not performed" |
 | `RUN_UNKNOWN` | No such run, or the caller may not see it |
+| `PREVIEW_STALE` | A call approved over a preview no longer matches it: the record moved since `ifVersion`, or the preview was used, expired, made for another caller or another call. Nothing was done; the preview is spent (J§7.1) |
 
 ---
 
@@ -638,6 +666,7 @@ New `hatpCode` values (§10.1):
 | Recorder hides or reorders entries | Gap-free `seq`, `prevHash` chain, and participant-signed receipts the Recorder cannot forge (J§6.2). |
 | A Recorder crash loses entries or repeats calls | Intents are logged before calls are forwarded, and recovery rebuilds and checks the chain (J§6.4). Only journal servers, which perform an entry at most once, are ever sent a call twice (J§5.4). |
 | A timed-out call is reported as reversible, or as never having run | It is recorded in doubt with the Recorder's receipt only; only the participant's own answer resolves it (J§5.4). |
+| The approver approves one state and the call meets another | A preview is pinned to the record's version and caller, and refused with `PREVIEW_STALE` if either moved; a refused preview is spent. Where the result still differs, the entry records a `deviation` anyone can recompute (J§7.1). |
 | Agent text in the ask misleads the approver | Summaries come from participants' `effect.summary`; agent-written `reason` is labelled as such (§10.3). |
 | Run Records leak personal data | `arguments` MAY be omitted (J§6.1); Recorders SHOULD apply the organisation's retention policy and restrict `hatp/journal/get` (J§10.1). |
 
@@ -661,7 +690,7 @@ These are folded into [hatp-v0.1.md](hatp-v0.1.md), which points back here for t
 2. **Partial reversibility.** A refund minus a fee is modelled as `cost`. Effects that reverse only in part (a message recalled for internal recipients but not external ones) may need per-recipient undo.
 3. **Redo.** Reversing a reversal is out of scope; a corrective action is a new run.
 4. **Long windows.** Authority is now re-checked at reversal time (`undoAuthority`, J§8.4). Still open: whether a role change should also notify the people whose runs can still be reversed.
-5. **Effect previews.** v0.3 also plans dry-run diffs for `compensate` and `final` tiers. The same `effect` object could describe a call before it happens and the change after it, so asks and reversals show one format.
+5. **Effect previews.** Settled for journaled calls in [#62](https://github.com/probita-ai/hatp/issues/62) (J§7.1): a signed preview in the same `effect` format, labelled with its certainty, bound by the approval, pinned to the record's version, and compared with the result. Still open: previews in transaction Plans (§5.1), where the initiator would gather them before the Plan is built so the Plan digest covers them, and the commit receipt would carry the observed effect.
 6. **Review calendars.** `minWindowSeconds` (J§7) is a fixed proxy for review time, so a Friday evening run and a Tuesday morning run are treated alike. Comparing `undoBy` with the next time someone is on duty would be more exact, but it puts a review calendar into the policy.
 7. **Self-confirmation.** Under `ask` (J§7), the principal never approves their own agent's call, so a person working alone needs a second approver for every irreversible call. A confirmation by the principal (an Answer to "send this email?") would be lighter, but it isn't an approval, and it is what an injected agent could most easily talk its user into. Is there a safe form of it?
 8. **Caps and reversals.** Settled in [#124](https://github.com/probita-ai/hatp/issues/124): never under `perRun`; under `perPeriod` only by policy, only what `detail.effect.returned` says came back, netted at the original call's time (J§7).
