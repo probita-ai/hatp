@@ -192,7 +192,26 @@ Approvals are `gateway-attested` by default. For `human-signed` approvals, put a
 | `planTotals`, `plannedAmount`, `authorityAmounts`, `routingCheck`, `amountProblem` | What a plan spends and what must be checked, computed the same way by every party. |
 | `approvalChallenge`, `verifyHumanSignature`, `webauthnKeyFromSpki` | Passkey approvals (spec §8.4.1). |
 | `createLockManager`, `createFencingGuard` | Locks with fencing tokens (spec §7.6). Give a participant `fencing` and an operation `fenced`, and a write with a stale token is refused. |
-| `createSigner`, `KeyRing`, `planDigest` | Keys, signatures and the plan digest. |
+| `createSigner`, `KeyRing`, `planDigest`, `rotateSigner` | Keys, signatures and the plan digest. `rotateSigner` retires a key: it still verifies what it signed before (spec §8.2). |
+| `seal`, `opened`, `MemoryVault`, `DirectoryVault` | Sealed values (spec §8.6, J§6.5): records chain and sign a salted digest, and carry the value apart as a disclosure that can be erased. |
+| `signPreview`, `previewDeviation`, `previewProblem` | Effect previews (J§7.1): a participant's signed dry run of one call, and the comparison with what the call did. |
+| `checkParticipant`, `checkJournalServer` | The conformance suite's behaviour checks ([spec/conformance.md](../spec/conformance.md)), run against your own participant or journal server. A passing journal server's undo is listed in `exercised`. |
+
+## Upgrading to 0.3.3
+
+**From 0.3.2**, nothing you use stops working. What to know:
+
+- **New event and error types.** `RunEvent` has `confirmed` (a reviewer confirmed an inferred link) and `erased`. `HatpCode` has `PREVIEW_STALE`. Add them if you `switch` over either.
+- **Links.** A call that uses an identifier an earlier call returned now gets an `inferred` link to it, in place of that entry's `default` link (J§6.1). With `inferredLinks: "replace-default"`, inferred links are a call's only links. `recorder.confirmLink()` turns one into `confirmed`.
+- **The Recorder log** has a new item, `ids`, holding the identifiers each result returned. If you read the log yourself, expect it.
+- **`verifyRecord` checks event `seq`** is gap-free. Records from earlier versions always were.
+- **Keys** may carry `retiredAt` or `revokedAt`, and `KeyRing` and `verifyObject` honour them: a retired key verifies only what it signed before, a revoked key nothing. `rotateSigner(old)` returns the next signer and the retired key to keep advertising.
+- **Previews:** a `JournalServer` may offer `preview`. The Recorder asks for one before it asks a human to approve a call, and the approval covers it (`Action.preview`). `signPreview` signs one; `previewDeviation` compares one with a result.
+- **Erasure:** `createRecorder({ seal: { vault } })`, `recorder.erase(runId, { entries, by })`, and `createCoordinator({ seal: true })`. Run and Transaction Records then carry `disclosures`, outside the signature; `opened(value, record.disclosures)` reads a sealed value. With a log, the Recorder needs a durable vault (`DirectoryVault`).
+- **Plans** may have more than one `final` branch with `allowMultipleFinal` and an approval group (spec §5.3). A failure after an earlier final emits `half-done` and ends `NEEDS_ATTENTION`.
+- **Caps:** `spend.creditReturned` lets `perPeriod` count what a reversal says came back. A compensate hook in `hatp-mcp` may return `returned`.
+- **Conformance:** `checkParticipant`, `checkJournalServer`, and the vectors in [spec/conformance](../spec/conformance.md).
+- **`hatp-mcp` 0.3.3** needs `hatp-protocol` 0.3.3.
 
 ## Upgrading to 0.3.2
 
