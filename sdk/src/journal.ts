@@ -271,6 +271,12 @@ export interface AutonomyPolicy {
     perRun?: Money | Money[];
     /** All runs for the same `onBehalfOf` over a rolling period. */
     perPeriod?: (Money & { periodSeconds: number }) | (Money & { periodSeconds: number })[];
+    /**
+     * Let a completed reversal free room under `perPeriod` (never `perRun`): only for an entry reversed with
+     * outcome `reversed`, only the amount its compensate receipt says came back (`detail.effect.returned`), and
+     * netted against the original charge at the charge's own time, so the credit leaves the window with it (J§7).
+     */
+    creditReturned?: boolean;
   };
   /** `<participant>#<operation>` → decision. Takes precedence over the class settings. */
   overrides?: Record<string, AutonomyDecision>;
@@ -294,10 +300,24 @@ export interface AutonomyVerdict {
 
 export type RunEvent =
   | { type: "reviewed"; by: string; at: string; prevHash: string }
-  | { type: "reversal"; reversalId: string; recordDigest: string; outcomes: Record<string, "reversed" | "failed" | "skipped" | "unknown">; at: string; prevHash: string }
+  | ReversalEvent
   | { type: "remedy"; txnId: string; remedies: string; at: string; prevHash: string }
   | RemindedEvent
   | ResolvedEvent;
+
+/**
+ * A reversal's reference in the run's chain (J§8.5): the Reversal Record's digest and each entry's outcome.
+ * `returned` carries, per reversed entry, the money its compensate receipt says came back (J§10.4).
+ */
+export interface ReversalEvent {
+  type: "reversal";
+  reversalId: string;
+  recordDigest: string;
+  outcomes: Record<string, ReversalOutcome>;
+  returned?: Record<string, Money>;
+  at: string;
+  prevHash: string;
+}
 
 /**
  * A reminder or escalation the Recorder sent (J§6.3), chained before it was sent, so an audit can tell a window that
@@ -351,8 +371,11 @@ export interface RunRecord extends RunHeader {
   closedAt?: string;
   entries: JournalEntry[];
   events: RunEvent[];
-  /** Money moved by this run's forwarded calls, per currency (J§7). */
-  spend?: { perRun: Money[] };
+  /**
+   * Money moved by this run's forwarded calls, per currency (J§7). `returned`: what reversals of its entries say
+   * came back. `perRun` never goes down: the cap bounds what was moved.
+   */
+  spend?: { perRun: Money[]; returned?: Money[] };
   issuedAt: string;
   signature?: Signature;
 }
@@ -633,7 +656,17 @@ export function createRecorder(opts: RecorderOptions) {
   const list = <T,>(x: T | T[] | undefined): T[] => (x === undefined ? [] : Array.isArray(x) ? x : [x]);
   const perRunCaps = list(policy?.spend?.perRun);
   const perPeriodCaps = list(policy?.spend?.perPeriod);
-  const ledger: { onBehalfOf?: string; at: number; currency: string; value: number }[] = []; // every forwarded money-moving call
+  // Every forwarded money-moving call, by runId/entryId, dated when it was forwarded. `returned` is what a
+  // reversal says came back, netted at the charge's own time so it leaves the period with it (J§7).
+  const ledger = new Map<string, { onBehalfOf?: string; at: number; currency: string; value: number; returned: number }>();
+  const credit = (runId: string, ev: ReversalEvent) => {
+    for (const [entryId, m] of Object.entries(ev.returned ?? {})) {
+      const l = ledger.get(`${runId}/${entryId}`);
+      // Only an entry that was reversed, and only in the currency it moved, up to what it moved.
+      if (!l || ev.outcomes[entryId] !== "reversed" || m.currency !== l.currency) continue;
+      l.returned = Math.min(l.value, l.returned + m.value);
+    }
+  };
   const unversioned = new Set<string>(); // operations that returned a compensate entry without effect.version
   // Operations whose undo has worked: declared by the policy, or reversed through this Recorder (J§7).
   const exercised = new Set<string>(policy?.exercisedUndo ?? []);
@@ -686,7 +719,10 @@ export function createRecorder(opts: RecorderOptions) {
     }
     for (const cap of perPeriodCaps.filter((x) => x.currency === amount.currency)) {
       const since = now() - cap.periodSeconds * 1000;
-      const so = ledger.filter((l) => l.onBehalfOf === run.header.onBehalfOf && l.currency === amount.currency && l.at > since).reduce((a, l) => a + l.value, 0);
+      let so = 0;
+      for (const l of ledger.values()) {
+        if (l.onBehalfOf === run.header.onBehalfOf && l.currency === amount.currency && l.at > since) so += l.value - (policy?.spend?.creditReturned ? l.returned : 0);
+      }
       if (so + amount.value > cap.value) return raise(`${cap.periodSeconds}s total ${so + amount.value} ${amount.currency} would pass the cap of ${cap.value}`);
     }
     return v;
@@ -715,7 +751,7 @@ export function createRecorder(opts: RecorderOptions) {
       const ev = item as RunEvent;
       run.events.push(ev);
       if (ev.type === "resolved") run.resolved.set(ev.entryId, ev);
-      if (ev.type === "reversal") { for (const [id, o] of Object.entries(ev.outcomes)) if (o === "reversed") run.reversed.add(id); noteReversed(run, ev.outcomes); }
+      if (ev.type === "reversal") { for (const [id, o] of Object.entries(ev.outcomes)) if (o === "reversed") run.reversed.add(id); noteReversed(run, ev.outcomes); credit(run.header.runId, ev); }
       if (ev.type === "reminded") for (const id of ev.entries) run.reminded.add(remindKey(id, ev.to, ev.reason));
     }
     return item;
@@ -728,7 +764,7 @@ export function createRecorder(opts: RecorderOptions) {
     if (!i.amount) return;
     // Counted when forwarded, whatever happens next: the cap bounds what was moved, or may have been (J§7).
     run.spent.set(i.amount.currency, (run.spent.get(i.amount.currency) ?? 0) + i.amount.value);
-    ledger.push({ onBehalfOf: run.header.onBehalfOf, at: Date.parse(i.at), currency: i.amount.currency, value: i.amount.value });
+    ledger.set(`${i.runId}/${i.entryId}`, { onBehalfOf: run.header.onBehalfOf, at: Date.parse(i.at), currency: i.amount.currency, value: i.amount.value, returned: 0 });
   };
 
   const itemOf = (e: JournalEntry): ReviewItem => ({ entryId: e.entryId, tool: e.tool, participant: e.participant, summary: e.effect?.summary, undoBy: e.undo?.undoBy });
@@ -1204,6 +1240,7 @@ export function createRecorder(opts: RecorderOptions) {
     const emit = emitTo(p.events);
     const branchState: Record<string, BranchState> = Object.fromEntries(plan.branches.map((b) => [b.branchId, "ENLISTED" as BranchState]));
     const outcomes: Record<string, ReversalOutcome> = {};
+    const returned: Record<string, Money> = {};
     let state: TxnState = "ABORTED";
     if (p.approved) {
       // A failed entry keeps what it depends on live.
@@ -1230,6 +1267,8 @@ export function createRecorder(opts: RecorderOptions) {
             const { receipt } = await server.compensate!(call);
             p.receipts.push(receipt);
             outcome = "reversed";
+            const back = (receipt.detail?.effect as { returned?: Money } | undefined)?.returned;
+            if (back && typeof back.value === "number" && Number.isFinite(back.value) && back.value >= 0 && typeof back.currency === "string") returned[entry.entryId] = { value: back.value, currency: back.currency };
             emit("compensated", { branchId: b.branchId, entryId: entry.entryId, effect: receipt.detail?.effect });
           } catch (err) {
             if (err instanceof HatpError && err.code !== "OUTCOME_UNKNOWN" && attempt === 0) {
@@ -1255,14 +1294,20 @@ export function createRecorder(opts: RecorderOptions) {
     // Kept in the log so a restarted Recorder can still answer for it (hatp/txn/status, J§10.2).
     log({ kind: "reversal-ended", runId, reversalId, record, outcomes });
     // The run's chain gets a reference to the record and each entry's outcome. Nothing in the run is edited.
-    append(run, { type: "reversal" as const, reversalId, recordDigest: hashObject(record), outcomes, at: iso(), prevHash: run.last });
+    append(run, { type: "reversal" as const, reversalId, recordDigest: hashObject(record), outcomes, ...(Object.keys(returned).length ? { returned } : {}), at: iso(), prevHash: run.last } satisfies ReversalEvent);
     const result: ReverseResult = { state, reversalId, plan, planDigest, outcomes, record };
     reversals.set(reversalId, { runId, plan, planDigest, state, decided: true, outcomes, record });
     return result;
   }
 
   function signed(run: RunState): RunRecord {
-    return signObject<RunRecord>({ type: "hatp.journal.run", hatp: "0.3", ...run.header, closedAt: run.closedAt, entries: run.entries, events: run.events, spend: run.spent.size ? { perRun: [...run.spent].map(([currency, value]) => ({ value, currency })) } : undefined, issuedAt: iso() }, opts.signer);
+    const back = new Map<string, number>();
+    for (const e of run.entries) {
+      const l = ledger.get(`${run.header.runId}/${e.entryId}`);
+      if (l?.returned) back.set(l.currency, (back.get(l.currency) ?? 0) + l.returned);
+    }
+    const spend = run.spent.size ? { perRun: [...run.spent].map(([currency, value]) => ({ value, currency })), ...(back.size ? { returned: [...back].map(([currency, value]) => ({ value, currency })) } : {}) } : undefined;
+    return signObject<RunRecord>({ type: "hatp.journal.run", hatp: "0.3", ...run.header, closedAt: run.closedAt, entries: run.entries, events: run.events, spend, issuedAt: iso() }, opts.signer);
   }
 
   /**
@@ -1305,7 +1350,7 @@ export function createRecorder(opts: RecorderOptions) {
           if (it.type === "resolved") run.resolved.set(it.entryId, it);
           if (it.type === "reviewed") run.reviewedAt = Date.parse(it.at);
           if (it.type === "reminded") for (const id of it.entries) run.reminded.add(remindKey(id, it.to, it.reason));
-          if (it.type === "reversal") { for (const [id, o] of Object.entries(it.outcomes)) if (o === "reversed") run.reversed.add(id); noteReversed(run, it.outcomes); }
+          if (it.type === "reversal") { for (const [id, o] of Object.entries(it.outcomes)) if (o === "reversed") run.reversed.add(id); noteReversed(run, it.outcomes); credit(runId, it); }
         }
       }
     }

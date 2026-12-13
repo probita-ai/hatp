@@ -406,7 +406,8 @@
         "resource": { "type": "string" },
         "versionBefore": { "type": "string" },
         "version": { "type": "string" },
-        "sideEffects": { "type": "array", "items": { "type": "string" } }
+        "sideEffects": { "type": "array", "items": { "type": "string" } },
+        "returned": { "$ref": "#/$defs/Money", "description": "For a call that moved money: what the reversal returned, which can differ from the announced cost (J§10.4). Under spend.creditReturned it frees room under perPeriod caps (J§7)." }
       }
     },
     "EntryUndo": {
@@ -495,6 +496,7 @@
         "reversalId": { "type": "string" },
         "recordDigest": { "$ref": "#/$defs/Digest" },
         "outcomes": { "type": "object", "additionalProperties": { "enum": ["reversed", "failed", "skipped", "unknown"] } },
+        "returned": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Money" }, "description": "reversal: per reversed entry, the money its compensate receipt says came back (J§10.4)." },
         "txnId": { "type": "string" },
         "remedies": { "type": "string" },
         "to": { "enum": ["principal", "approver"], "description": "reminded: who was told (J§6.3)." },
@@ -538,7 +540,8 @@
           "type": "object",
           "properties": {
             "perRun": { "type": "array", "items": { "$ref": "#/$defs/Money" } },
-            "perPeriod": { "type": "array", "items": { "$ref": "#/$defs/Money" } }
+            "perPeriod": { "type": "array", "items": { "$ref": "#/$defs/Money" } },
+            "returned": { "type": "array", "items": { "$ref": "#/$defs/Money" }, "description": "What reversals of this run's entries say came back. perRun never goes down (J§7)." }
           }
         },
         "issuedAt": { "$ref": "#/$defs/Timestamp" },

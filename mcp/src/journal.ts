@@ -63,8 +63,9 @@ export interface JournaledTool {
   /**
    * Reverses the call. The binding has already checked the window, `ifVersion` against `currentVersion`, and that the
    * request carries `ifVersion` or `force`. Throw HatpError to refuse (for example `UNDO_CONFLICT` for rules of your own).
+   * For a tool that moves money, `returned` is what the reversal actually gave back, after any fee (J§10.4).
    */
-  compensate?(call: JournaledCall, o: { ifVersion?: string; force: boolean }): Promise<{ summary: string; version?: string; sideEffects?: string[] }>;
+  compensate?(call: JournaledCall, o: { ifVersion?: string; force: boolean }): Promise<{ summary: string; version?: string; sideEffects?: string[]; returned?: Money }>;
 }
 
 type TokenRecord = JournaledCall & { done?: Receipt; pending?: Promise<{ receipt: Receipt }>; keepUntil: number };
@@ -460,7 +461,7 @@ export function journalTools(server: McpServer, opts: JournalToolsOptions): { ca
     }
     const receipt = signObject<Receipt>({
       type: "hatp.receipt", txnId: rec.runId, branchId: rec.entryId, planDigest: p.planDigest, phase: "compensate", outcome: "reversed",
-      detail: { effect: { summary: done.summary, resource: rec.effect.resource, versionBefore: force ? current : p.ifVersion, version: done.version, sideEffects: done.sideEffects ?? [] } },
+      detail: { effect: { summary: done.summary, resource: rec.effect.resource, versionBefore: force ? current : p.ifVersion, version: done.version, sideEffects: done.sideEffects ?? [], ...(done.returned ? { returned: done.returned } : {}) } },
       issuedAt: iso(), issuer: id,
     }, opts.signer);
     try { store?.append({ kind: "compensated", token, receipt }); } catch { /* it happened; after a restart, a retry is refused as in doubt */ }
