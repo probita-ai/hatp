@@ -26,7 +26,9 @@
         "kid": { "type": "string" },
         "kty": { "const": "OKP" },
         "crv": { "const": "Ed25519" },
-        "x": { "type": "string" }
+        "x": { "type": "string" },
+        "retiredAt": { "$ref": "#/$defs/Timestamp", "description": "Rotated out: verifies only what was signed before this time (§8.2)." },
+        "revokedAt": { "$ref": "#/$defs/Timestamp", "description": "Reported compromised: trusted for nothing (§8.2)." }
       }
     },
     "WebAuthnKey": {

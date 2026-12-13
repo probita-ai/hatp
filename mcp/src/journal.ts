@@ -223,6 +223,11 @@ function prune(state: JournalState, now: number): void {
 export interface JournalToolsOptions {
   /** The participant's key. `signer.id` is its participant URI, and `signer.kid` must start with it and "#". */
   signer: Signer;
+  /**
+   * Earlier keys, retired (`rotateSigner`) or revoked, still advertised so Recorders can check what they signed,
+   * or learn that they are no longer trusted (spec §8.2). Each kid must be in the participant's namespace.
+   */
+  previousKeys?: Jwk[];
   tools: Record<string, JournaledTool>;
   /** How long a preview stays usable (J§7.1). Default 7200: longer than the Recorder's default time to decide. */
   previewSeconds?: number;
@@ -257,6 +262,11 @@ export function journalTools(server: McpServer, opts: JournalToolsOptions): { ca
   const now = opts.now ?? Date.now;
   const id = opts.signer.id;
   if (!opts.signer.kid.startsWith(`${id}#`)) throw new Error(`hatp-mcp: key ${opts.signer.kid} is outside ${id}'s namespace`);
+  for (const k of opts.previousKeys ?? []) {
+    if (!k.kid.startsWith(`${id}#`)) throw new Error(`hatp-mcp: key ${k.kid} is outside ${id}'s namespace`);
+    if (k.kid === opts.signer.kid) throw new Error(`hatp-mcp: ${k.kid} is the current key; list only earlier ones`);
+    if (!k.retiredAt && !k.revokedAt) throw new Error(`hatp-mcp: ${k.kid} is an earlier key but says neither retiredAt nor revokedAt`);
+  }
   for (const [name, t] of Object.entries(opts.tools)) {
     const problem = undoProblem(t.undo);
     if (problem) throw new Error(`hatp-mcp: ${name}'s undo declaration is invalid: ${problem}`);
@@ -270,7 +280,7 @@ export function journalTools(server: McpServer, opts: JournalToolsOptions): { ca
     ...c,
     roles: c.roles.includes("journal") ? c.roles : [...c.roles, "journal"],
     operations: { ...c.operations, ...Object.fromEntries(Object.entries(opts.tools).map(([n, t]) => [n, { ...c.operations?.[n], undo: t.undo, ...(t.amountFrom ? { amountFrom: t.amountFrom } : {}), ...(t.preview ? { preview: true } : {}) }])) },
-    keys: addKey(c.keys, opts.signer.publicJwk),
+    keys: [...(opts.previousKeys ?? []), opts.signer.publicJwk].reduce(addKey, c.keys),
   }));
 
   const callerOf = opts.caller ?? ((extra: Extra) => extra.authInfo?.clientId as string | undefined);

@@ -12,6 +12,13 @@ export interface Jwk {
   kty: "OKP";
   crv: "Ed25519";
   x: string;
+  /**
+   * Rotated out at this time (spec §8.2): it signs nothing new, and verifies only what was signed before it. The
+   * owner keeps advertising it, so older records still verify.
+   */
+  retiredAt?: string;
+  /** Reported compromised at this time (spec §8.2): it is no longer trusted for anything, whatever it signed. */
+  revokedAt?: string;
 }
 
 /**

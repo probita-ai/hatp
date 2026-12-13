@@ -615,6 +615,16 @@ The effective deadline is not part of the plan digest. Approvals stay bound to t
 - Keys are published as JWK (OKP / Ed25519) in Human Cards, Agent Cards, the participant's MCP capability declaration (§9), or, for Human Card issuers, the organisation's discovery document (§4.5).
 - Future versions will define a JWS/COSE envelope; v0.1 keeps the detached form for simplicity.
 
+**Rotation.** Records are kept for years, and keys change: a record signed with a retired key must still verify, and a stolen key must stop being trusted.
+
+- **Key ids are never reused.** A new key gets a new `kid` in the owner's namespace (`<issuer>#key-2`). A verifier finds a signature's key by its `kid`.
+- **Retiring.** When an owner rotates, it marks the old key `"retiredAt": <time>` and signs nothing more with it. It keeps advertising the retired key beside the new one, wherever it advertised it, for as long as anything it signed with it is kept.
+- **Revoking.** An owner that learns a key was compromised marks it `"revokedAt": <time>` and keeps advertising it, so verifiers learn not to trust it.
+- **Signing time.** A signed object's signing time is the time it states: `issuedAt` (receipts, previews, Run Records), `decidedAt` (Approvals, decisions), `recordedAt` or `at`, or, for a Transaction or Reversal Record, the `at` of its last event. It is the signer's own claim.
+- **Verifying.** A verifier MUST NOT accept a signature by a revoked key, whatever its date: whoever holds a stolen key can write any date. An auditor with independent evidence of when something was signed, such as a copy archived before the compromise, MAY accept what is dated before `revokedAt`, and says so. A retired key verifies only an object whose signing time is before `retiredAt`; an object with no signing time, such as a Human Card, needs a key that is neither retired nor revoked. A directory that rotates its issuer key therefore re-issues its cards.
+- **Learning.** A verifier that sees a key's `retiredAt` or `revokedAt` keeps it, even if it later reads an older advertisement without it, and keeps the earliest date it has seen.
+- A Recorder (J§6.1) or coordinator that checks receipts as they arrive checks them against the keys as advertised then, and a verifier rechecks records against the keys as they are now. A record that verified when written can stop verifying if a key in it is later revoked: that is the intended outcome.
+
 ### 8.3 Receipts
 
 Every participant response to prepare, commit, abort, and compensate includes a Receipt:
@@ -784,6 +794,8 @@ JSON-RPC errors use code `-32050` with `data.hatpCode`:
 | Target changes between approval and commit | `compensate` and `final` participants return `preconditions` at prepare and refuse a commit if a version or scope changed (§7.3); the transaction rolls back. |
 | Agent forges or inflates authority claims | Authority is enforced by the Human Gateway against org policy, never by the agent. |
 | Card spoofing | Cards are issuer-signed; consumers verify against the issuer's published keys. |
+| A signing key is stolen | Its owner marks it `revokedAt` and keeps advertising it; verifiers then accept nothing it signed, whatever date it bears (§8.2). |
+| Old records stop verifying after a routine rotation | Retired keys stay advertised with `retiredAt`, and verify what they signed before it (§8.2). |
 | Self-approval / separation-of-duty bypass | The gateway enforces org SoD rules; `onBehalfOf` and the initiator's principal are always excluded from approving their own spend. |
 | Approval fatigue (rubber-stamping) | Gateways SHOULD rate-limit asks per human, batch similar asks, and show effect summaries rather than raw text. |
 | Exposure of human contact details or workload | Channels are types only; workload and status MAY be coarse or hidden outside the org. |
