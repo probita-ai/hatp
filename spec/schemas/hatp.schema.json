@@ -221,6 +221,7 @@
             }
           }
         },
+        "allowMultipleFinal": { "type": "boolean", "description": "Accepts that a later final branch can fail after an earlier one took effect (§5.3). Needs an approval group." },
         "recoveryOf": { "type": "string", "description": "A txnId (v0.1 §6.5), or a runId whose entry this remedies (J§8.7)." },
         "remedies": { "type": "string", "description": "With recoveryOf naming a runId: the entryId this transaction remedies." },
         "recovery": {

@@ -24,6 +24,27 @@ export function amountProblem(plan: Plan): string | undefined {
   return undefined;
 }
 
+/**
+ * Why a plan's `final` branches can't run, or undefined (spec §5.3): more than one needs `allowMultipleFinal`,
+ * and then a human approval group to accept the risk. Checked by coordinator and gateway alike.
+ */
+export function finalsProblem(plan: Plan): string | undefined {
+  const finals = plan.branches.filter((b) => b.tier === "final");
+  if (finals.length < 2) return undefined;
+  if (plan.allowMultipleFinal !== true) return "at most one final-tier branch: declare the others compensate if they can be undone, split the plan, or set allowMultipleFinal to accept that it can end half done (spec §5.3)";
+  if (!plan.approvals?.length) return "allowMultipleFinal needs an approval group: a human has to accept that the plan can end half done (spec §5.3)";
+  return undefined;
+}
+
+/**
+ * For a plan with more than one `final` branch (spec §5.3): for each final step after the first, the final
+ * steps that will already have taken effect if it fails. Gateways show it; it is computed from the plan alone.
+ */
+export function halfDoneRisk(plan: Plan): { ifFails: string; leavesDone: string[] }[] {
+  const finals = plan.branches.filter((b) => b.tier === "final").map((b) => b.branchId);
+  return finals.slice(1).map((id, i) => ({ ifFails: id, leavesDone: finals.slice(0, i + 1) }));
+}
+
 /** What a branch is planned to cost: its own amount, or the sum of the branches it settles (spec §5.1). */
 export function plannedAmount(plan: Plan, branch: Branch): Money | undefined {
   if (!branch.settles) return branch.amount;

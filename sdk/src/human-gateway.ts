@@ -1,7 +1,7 @@
 // Human Gateway: humans as transaction participants (spec §6.3, §8.4).
 // Resolves human:// addresses, delivers asks over pluggable channels, escalates on SLA
 // expiry, enforces quorum, and returns approvals signed over the plan digest.
-import { amountProblem, exact, withTolerance } from "./amounts.ts";
+import { amountProblem, exact, finalsProblem, halfDoneRisk, withTolerance } from "./amounts.ts";
 import { nonce, planDigest, signObject } from "./crypto.ts";
 import type { Signer } from "./crypto.ts";
 import { actionAmount, actionChallenge, actionDigest } from "./actions.ts";
@@ -25,6 +25,11 @@ export interface AskSummary {
   deadline: string;
   decideBy: string;
   lines: { participant: string; tool: string; arguments: Record<string, unknown>; amount?: Money; settles?: string[]; tier: string }[];
+  /**
+   * For a plan that accepts more than one final step (`allowMultipleFinal`, spec §5.3): for each final step after
+   * the first, the irreversible steps that will already have happened if it fails. Channels MUST show it.
+   */
+  halfDone?: { ifFails: { participant: string; tool: string }; leavesDone: { participant: string; tool: string }[] }[];
   totals: Money[];
   /** The most this approval allows: `totals` plus tolerance on anything not yet held. Equal to `totals` when nothing can move (spec §10.3). */
   maxTotals: Money[];
@@ -330,7 +335,12 @@ export function summarize(plan: Plan, group: ApprovalGroup): AskSummary {
     lines: plan.branches.map((b) => ({ participant: b.participant, tool: b.operation.tool, arguments: b.operation.arguments, amount: shown(b), settles: b.settles, tier: b.tier })),
     totals: sum(shown),
     maxTotals: sum(most),
+    ...(plan.allowMultipleFinal ? { halfDone: halfDoneRisk(plan).map((r) => ({ ifFails: step(r.ifFails), leavesDone: r.leavesDone.map(step) })) } : {}),
   };
+  function step(id: string) {
+    const b = plan.branches.find((x) => x.branchId === id)!;
+    return { participant: b.participant, tool: b.operation.tool };
+  }
 }
 
 /** A Reversal Plan's ask: rendered from its structured branches, as for any Plan (§10.3). */
@@ -464,6 +474,9 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
     if (!group) throw new HatpError("TXN_UNKNOWN", `no approval group ${groupId}`);
     const { failure, ...check } = routingCheck(req.plan, group);
     if (failure) return { group, candidates: [], routing: { ...check, humans: [] }, failure };
+    // Checked here too, not left to the coordinator: nobody is asked to approve a plan that can end half done unawares.
+    const finals = (req.plan as { hatp: string }).hatp === "0.1" ? finalsProblem(req.plan) : undefined;
+    if (finals) return { group, candidates: [], routing: { ...check, humans: [] }, failure: { code: "PLAN_INVALID", message: finals } };
     const exclude = req.plan.onBehalfOf ? [req.plan.onBehalfOf] : [];
     const result = opts.directory.evaluate({ address: group.address, requirement: group.requirement, amounts: check.checked === "absent" ? [] : check.checked, exclude, deadline: group.decideBy, assurance: group.assurance, now: now() });
     const candidates = result.candidates.map((c) => c.id);

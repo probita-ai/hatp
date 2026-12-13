@@ -1,7 +1,7 @@
 // Coordinator: runs the HATP transaction state machine (spec §5–§7) and emits a
 // signed, hash-chained Transaction Record (spec §8.5).
 import { appendFileSync, readFileSync } from "node:fs";
-import { amountProblem, plannedAmount } from "./amounts.ts";
+import { amountProblem, finalsProblem, halfDoneRisk, plannedAmount } from "./amounts.ts";
 import { hashObject, planDigest, signObject } from "./crypto.ts";
 import type { KeyRing, Signer } from "./crypto.ts";
 import type { ReversalRecord } from "./journal.ts";
@@ -127,7 +127,8 @@ export function validatePlan(plan: Plan, now = Date.now()): void {
     if (ids.has(b.branchId)) fail(`duplicate branchId ${b.branchId}`);
     ids.add(b.branchId);
   }
-  if (plan.branches.filter((b) => b.tier === "final").length > 1) fail("at most one final-tier branch: declare the others compensate if they can be undone, or split the plan (spec §5.3)");
+  const finals = finalsProblem(plan);
+  if (finals) fail(finals);
   const badAmount = amountProblem(plan);
   if (badAmount) fail(badAmount);
   const settled = new Set<string>();
@@ -714,10 +715,12 @@ export function createCoordinator(opts: CoordinatorOptions) {
       }
     };
 
+    const finalsDone: string[] = [];
     for (const b of [...byTier("compensate"), ...byTier("final")]) {
       try {
         const r = await commitOne(b.branchId, b.participant);
         if (b.tier === "compensate") done.push({ branchId: b.branchId, participant: b.participant, token: r.compensationToken ?? "" });
+        else finalsDone.push(b.branchId);
       } catch (e) {
         let message = (e as Error).message;
         // Only an answer from the participant (an HATP error) proves the effect did not happen.
@@ -725,6 +728,7 @@ export function createCoordinator(opts: CoordinatorOptions) {
           const outcome = await resolveInDoubt(b, message);
           if (outcome === "committed") {
             state = "COMMITTING";
+            finalsDone.push(b.branchId);
             continue;
           }
           if (outcome === "escalated") {
@@ -737,6 +741,20 @@ export function createCoordinator(opts: CoordinatorOptions) {
           message = outcome.failed;
         }
         branchState[b.branchId] = "FAILED";
+        if (finalsDone.length) {
+          // An earlier final step took effect and can't be undone (allowMultipleFinal, spec §5.3): the
+          // transaction is half done. Rolling back the rest, or capturing the holds, would each be a guess, so
+          // everything is left as it stands, holds live, for a human to choose; the options are offered, not taken.
+          const live = byTier("hold").map((h) => h.branchId);
+          const notRun = byTier("final").map((f) => f.branchId).filter((id) => id !== b.branchId && !finalsDone.includes(id));
+          const options: RecoveryOption[] = [{ kind: "roll-back", branches: [...done.map((d) => d.branchId), ...live] }];
+          if (live.length) options.push({ kind: "capture-holds", branches: live });
+          for (const id of finalsDone) if (participant(plan.branches.find((x) => x.branchId === id)!.participant).compensate) options.push({ kind: "undo-final", branchId: id });
+          state = "NEEDS_ATTENTION";
+          emit("half-done", { failed: b.branchId, message, done: [...finalsDone], notRun, options });
+          emit("end", { state });
+          return finish();
+        }
         await rollback(b.branchId, message);
         emit("end", { state });
         return finish();
@@ -852,11 +870,14 @@ export function createCoordinator(opts: CoordinatorOptions) {
         state = "COMMITTED";
         const tier = (t: string) => plan.branches.filter((b) => b.tier === t && branchState[b.branchId] !== "COMMITTED");
         let failure: { branchId: string; message: string; known: boolean } | undefined;
+        // Final steps committed before the crash: with allowMultipleFinal, a later failure leaves them standing.
+        const finalsDone = plan.branches.filter((b) => b.tier === "final" && branchState[b.branchId] === "COMMITTED").map((b) => b.branchId);
         for (const b of [...tier("compensate"), ...tier("final")]) {
           try {
             const r = await send(b.branchId, "commit", commitDecision);
             branchState[b.branchId] = "COMMITTED";
             if (r && "compensationToken" in r && r.compensationToken) tokens[b.branchId] = r.compensationToken as string;
+            if (b.tier === "final") finalsDone.push(b.branchId);
             emit("committed", { branchId: b.branchId });
           } catch (e) {
             failure = { branchId: b.branchId, message: (e as Error).message, known: e instanceof HatpError };
@@ -867,6 +888,12 @@ export function createCoordinator(opts: CoordinatorOptions) {
           // No answer from the final step: as in a live run, nobody can say whether it took effect.
           branchState[failure.branchId] = "IN_DOUBT";
           emit("in-doubt", { branchId: failure.branchId, message: failure.message });
+          state = "NEEDS_ATTENTION";
+        } else if (failure && finalsDone.length) {
+          // Half done, as in a live run: left as it stands, holds live, for a human (spec §5.3).
+          branchState[failure.branchId] = "FAILED";
+          const notRun = plan.branches.filter((b) => b.tier === "final" && b.branchId !== failure!.branchId && !finalsDone.includes(b.branchId)).map((b) => b.branchId);
+          emit("half-done", { failed: failure.branchId, message: failure.message, done: finalsDone, notRun });
           state = "NEEDS_ATTENTION";
         } else if (failure) {
           branchState[failure.branchId] = "FAILED";
@@ -965,6 +992,9 @@ function verifyTransaction(record: TransactionRecord, keyring: KeyRing, opts: { 
   const problems: string[] = [];
   if (!keyring.verify(record)) problems.push("record signature invalid");
   if (planDigest(record.plan) !== record.planDigest) problems.push("plan digest mismatch");
+  // More than one final step only with the risk accepted in the plan, and a human group to accept it (spec §5.3).
+  const finals = finalsProblem(record.plan);
+  if (finals) problems.push(`plan: ${finals}`);
 
   let prev = "sha256:genesis";
   for (const e of record.events) {

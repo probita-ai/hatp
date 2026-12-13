@@ -263,7 +263,7 @@ Rules:
 
 - `txnId` MUST be globally unique (ULID or UUIDv7 RECOMMENDED).
 - `operation.tool` and `operation.arguments` SHOULD match an MCP tool the participant exposes, so existing tool schemas validate arguments.
-- A Plan MUST contain **at most one** `final`-tier branch (§5.3). A coordinator MUST reject a Plan with more, with `PLAN_INVALID`.
+- A Plan MUST contain **at most one** `final`-tier branch (§5.3), unless it sets `"allowMultipleFinal": true` and has at least one approval group. A coordinator MUST reject any other Plan with more than one, with `PLAN_INVALID`, and a Human Gateway MUST vote `no` with `PLAN_INVALID` on it without relying on the coordinator having checked.
 - Every `amount`, including `requirement.amount`, MUST be a finite number of zero or more, and `tolerance.amountPercent` MUST NOT be negative. A negative amount would offset a real cost in the totals, and a negative tolerance would shrink them. A coordinator MUST reject such a Plan with `PLAN_INVALID`, and a Human Gateway MUST vote `no` with `PLAN_INVALID` without relying on the coordinator having checked. Money coming back is a separate transaction, never a credit against a cost in the same Plan.
 - Sums MUST NOT differ because of binary rounding: $412.10 and $588.20 total exactly $1000.30. An implementation using floating point normalises totals to 15 significant digits before comparing them.
 - An amount is stated once, on the branch where the cost arises, so the plan's total per currency is the sum of its branches' `amount`s. A branch that moves money MUST state `amount`, unless it pays for other branches: then it names them in `settles`, like `charge` above, and states no `amount` of its own. Its planned amount is the sum of the branches it settles. A coordinator MUST reject with `PLAN_INVALID` a Plan where a settled branch is missing or has no `amount`, a branch is settled twice, the settled branches differ in currency, or a settling branch states `amount`.
@@ -307,6 +307,15 @@ Placing the single irreversible step *before* committing holds, while holds are 
 **Only one `final` step.** If two steps could each fail at commit and neither can be undone, no order is safe: whichever runs second can fail after the first has taken effect. A plan with two such steps cannot be built. One of them must offer `compensate` (for example cancel with refund), or the work must be split into separate transactions, each with its own approval.
 
 This is the same rule production transaction managers enforce. Narayana, the JBoss transaction manager, implements the last resource commit optimisation: one one-phase resource may commit at the end of two-phase commit, and a second is rejected by default (`com.arjuna.ats.jta.allowMultipleLastResources=false`). Its documentation calls the override "transactionally unsafe" and recommends wrapping the extra resources in compensating transactions instead (Appendix A).
+
+**Accepting the risk.** Some work has no safe split: a ticket and its confirmation email, neither of which can be taken back. Like Narayana, HATP allows the override per Plan, off by default, and makes the risk visible to the person who accepts it:
+
+- The Plan sets `"allowMultipleFinal": true`. It is part of the Plan, so the plan digest, every Approval, and the Transaction Record carry it.
+- The Plan MUST have at least one approval group: a human accepts the risk, never the agent alone.
+- The Human Gateway MUST show, for each `final` step after the first, which `final` steps will already have taken effect if it fails. It computes this from the Plan alone (the reference SDK's `halfDoneRisk`), as it renders every ask from the structured Plan (§10.3).
+- `final` branches commit one at a time, in Plan order, in step 2 above. If the first fails, the coordinator rolls back as for a single `final` step. A step in doubt is handled as above, and so escalates with the holds live.
+- **Half done.** If a later `final` step fails after an earlier one took effect, the transaction can't be rolled back, and capturing the holds would pay for something incomplete. The coordinator does neither. It records a `half-done` event (the failed step, the `final` steps done, those not run, and the recovery options), leaves the compensate steps and the holds as they stand, holds live, and ends in `NEEDS_ATTENTION`. The options (`roll-back` the rest, `capture-holds`, `undo-final` where a provider can) are offered, never taken: each is a new action that needs fresh consent, as in §6.5. A coordinator that recovers from its log (§6.1) reaches the same state.
+- A verifier MUST reject a record with more than one `final` branch whose Plan doesn't set `allowMultipleFinal`, or has no approval group (§8.5).
 
 **A `final` step in doubt.** If the `final` commit gets no answer, the effect may or may not have happened: the airline may have ticketed the seat and the response got lost. Capturing the holds and voiding them would each be a guess. The coordinator MUST NOT treat the missing answer as a failure. Instead it:
 
@@ -813,7 +822,9 @@ Asks are what humans approve, so they are a prime target. A Human Gateway MUST r
   - Done: Recorder crash recovery ([#114](https://github.com/probita-ai/hatp/issues/114)): a durable log with an intent before each call, and `recover()`, which checks the chain, finishes the call in flight and completes an approved reversal (J§6.4).
   - Done: reversibility-gated autonomy in the reference SDK ([#58](https://github.com/probita-ai/hatp/issues/58)): `allow`, `ask` (through `hatp/ask/approve`, the principal excluded) or `block` per operation, `overrides`, `minWindowSeconds`, operations that return no version treated as `unknown`, and spending caps per run and per principal over a rolling period. Refused calls are journaled as `not-run`.
   - Done: reversal in the reference SDK ([#57](https://github.com/probita-ai/hatp/issues/57)): the reversal set with dependent entries, `check`, a Reversal Plan approved through the Human Gateway (or the principal's own request where J§8.4 allows), compensation latest first with failed entries keeping their dependencies live, and a Reversal Record that `verifyRecord` checks.
-  - Also planned: effect previews (dry-run diffs) for `compensate` and `final` tiers, multi-`final` transactions with explicit risk acceptance (opt-in per plan and recorded in the Transaction Record, like Narayana's `allowMultipleLastResources`; §5.3), and a conformance test suite.
+  - Done: effect previews for journaled calls ([#62](https://github.com/probita-ai/hatp/issues/62), J§7.1). Previews in transaction Plans remain planned.
+  - Done: multi-`final` transactions with explicit risk acceptance ([#63](https://github.com/probita-ai/hatp/issues/63)): `allowMultipleFinal`, opt-in per Plan and recorded in the Transaction Record, like Narayana's `allowMultipleLastResources` (§5.3).
+  - Also planned: a conformance test suite.
 
 ---
 

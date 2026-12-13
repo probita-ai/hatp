@@ -127,6 +127,12 @@ export interface Plan {
     basePlanDigest: string;
     branches: Record<string, HeldBranch>;
   };
+  /**
+   * Accepts the risk of more than one `final` branch (spec §5.3): run in Plan order, a later one can fail after
+   * an earlier one took effect, leaving the transaction half done. Needs an approval group, and the ask says
+   * which steps could end half done. Like Narayana's `allowMultipleLastResources`, it is off by default.
+   */
+  allowMultipleFinal?: boolean;
   /** txnId of the transaction this one recovers from (spec §6.5). */
   recoveryOf?: string;
   /** What the principal consented to in advance, should recovery be needed. */
