@@ -232,7 +232,7 @@ test("a crash while a call is in flight: the restarted Recorder asks the journal
   c.call = async (req) => { await lost(req); return never(); };
   void first.recorder.call(runId, { participant: c.id, tool: "update_deal", arguments: { deal: "D-2", stage: "Lost" } });
   await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(first.log.map((l) => l.kind), ["run", "intent", "item", "intent"], "the intent is logged before the call leaves");
+  assert.deepEqual(first.log.map((l) => l.kind), ["run", "intent", "item", "ids", "intent"], "the intent is logged before the call leaves");
 
   c.call = lost;
   const second = world({ crm: c, signer });
@@ -282,7 +282,7 @@ test("recovery restores spending totals and review state, survives a torn last l
   appendFileSync(path, '{"kind":"intent","intent":{"runId'); // the process died mid-write
 
   const items = readRecorderLog(path);
-  assert.equal(items.length, 4, "the torn line is skipped");
+  assert.deepEqual(items.map((i) => i.kind), ["run", "intent", "item", "ids", "item"], "the torn line is skipped");
   const gateway = { askApprove: async () => ({ decision: "reject" as const, approvals: [] }) } as never;
   const second = createRecorder({ id: signer.id, signer, servers: () => c, keyring: new KeyRing().add(c.signer.publicJwk), autonomy: { policy: { ...policy, approver: "human://acme.com/role/team-lead" }, gateway } });
   await second.recover(items);

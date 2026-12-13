@@ -231,12 +231,13 @@ A call can time out, or lose its connection, after the participant has performed
   |---|---|
   | `declared` | This entry's `effect.uses` contains an earlier entry's `effect.resource` (J§5.2). For example, `e1` created contact C-17 and `e2` declares it used C-17. |
   | `host` | The agent host says this call used an earlier result. |
-  | `confirmed` | A reviewer confirmed an `inferred` link. The link records `confirmedBy` and `confirmedAt`. |
-  | `inferred` | An argument value matches a value from an earlier result, such as an ID that call returned. |
+  | `confirmed` | A reviewer confirmed an `inferred` link. Readers see `confirmedBy` and `confirmedAt` (below). |
+  | `inferred` | An argument holds an **identifier** that an earlier call returned, in its result or as its `effect.resource`. The link records the `argument` as a JSON Pointer. |
   | `default` | Neither the participant nor the host said anything: every earlier entry in the run. |
 
-- `default` links MUST be added for an entry unless its participant declared `effect.uses` (an empty list included) or the host supplied links. Inferred links are recorded but do not replace the default, because matching values misses implicit dependencies. The Recorder's policy MAY let them replace it, and records that choice in the run header.
-- An `inferred` link never becomes `declared` automatically: only the participant's `effect.uses` produces `declared`. A human can confirm it (`confirmed`), and confirmed links count like `host` links.
+- `default` links MUST be added for an entry unless its participant declared `effect.uses` (an empty list included) or the host supplied links. Where they are added, an earlier entry that an inferred link points to gets that link in place of its default one, so the approver sees the likelier reason; the default still covers every other earlier entry, because matching values misses implicit dependencies. A Recorder MAY let inferred links replace the default: an entry with at least one inferred link then has only those. It records that choice in the run header as `"dependencies": "inferred-replaces-default"`, which the header digest covers. Nothing is inferred over the participant's `effect.uses` or the host's links.
+- **Identifiers.** Matching any equal value would link calls that merely share a status or a date, so only identifiers count: a string that is a URI, an email address, a token of at least 4 characters with both letters and digits (`D-881`), or a number of at least 6 digits written as a string. Dates, times, words and JSON numbers never count. Strings are split on whitespace and brackets first, so an ID inside a sentence counts. A result's `_meta` is protocol, not result, and is never searched. The Recorder keeps each entry's identifiers in its log, outside the chain, so a restarted Recorder still infers links to calls made before it stopped (J§6.4). The Run Record never carries results.
+- An `inferred` link never becomes `declared` automatically: only the participant's `effect.uses` produces `declared`. A human reviewer can confirm it. The entry isn't edited: the Recorder chains a `confirmed` event (`entryId`, `dependsOn`, `by`, `at`), and readers apply it, so the link reads `confirmed` with `confirmedBy` and `confirmedAt`. Only an inferred link can be confirmed, once, by a `human://` reviewer. A confirmation says the link exists, not that there are no others, so it doesn't remove the entry's default links. It ranks with `host` links: the approver of a reversal sees that a person checked it.
 - `arguments` MAY be omitted to protect privacy; `callDigest` still binds the entry to them.
 - `prevHash` is the SHA-256 of the canonical form of the item recorded just before this one, entry or event (J§6.2), as in §8.5.
 - `outcome` is one of:
@@ -280,7 +281,8 @@ The Recorder emits a Run Record when a run closes, and serves the current one on
   - `reviewed`: an acknowledgement (J§6.3);
   - `reversal`: a reversal and each entry's outcome (J§8.5). `recordDigest` is the digest of the Reversal Record, which is kept separately;
   - `remedy`: a linked transaction (J§8.7);
-  - `resolved`: how an in-doubt entry turned out (J§5.4).
+  - `resolved`: how an in-doubt entry turned out (J§5.4);
+  - `confirmed`: a reviewer confirmed an inferred link (J§6.1).
 - **One chain.** Entries and events form a single hash chain in the order the Recorder recorded them: each item's `prevHash` is the SHA-256 of the canonical form of the item recorded just before it, whether that was an entry or an event. The first item's `prevHash` is the digest of the run header (the record without `entries`, `events`, `spend`, `closedAt`, `issuedAt` and `signature`).
 - `spend` holds the running totals the caps in J§7 count, per currency.
 - The Recorder signs the whole record, without `signature`, each time it issues it. `closedAt` is absent while the run is open.
@@ -289,8 +291,9 @@ Anyone holding the record and the public keys can verify offline that:
 
 1. each entry with a participant receipt was performed by that participant with exactly those arguments (`callDigest`);
 2. no entry was removed or reordered (`seq` is gap-free and `prevHash` chains);
-3. each resolution follows an in-doubt entry, is the only one for it, and carries that participant's receipt for that call; and
-4. every reversal was approved over a plan listing exactly the entries it compensated (J§8.4).
+3. each resolution follows an in-doubt entry, is the only one for it, and carries that participant's receipt for that call;
+4. each confirmation follows its entry, names an inferred link that entry carries, and was made once, by a human; and
+5. every reversal was approved over a plan listing exactly the entries it compensated (J§8.4).
 
 ### 6.3 Review before windows close
 
@@ -343,7 +346,7 @@ On restart, the Recorder recovers each run from its log, and refuses any run who
    - there is one intent per entry, and at most one call (the next one) was in flight.
 
    The chain shows corruption, not tampering: whoever can rewrite the log can rewrite all of it. The Run Record's signature and the participants' receipts are what an auditor relies on (J§6.2).
-2. **What the chain implies.** It restores the spending totals from the intents, and what reversals returned from the `reversal` events (J§7), which entries were reversed, the latest acknowledgement, and the reminders for windows still open (J§6.3).
+2. **What the chain implies.** It restores the spending totals from the intents, and what reversals returned from the `reversal` events (J§7), which entries were reversed, the latest acknowledgement, and the reminders for windows still open (J§6.3). Each entry's identifiers (J§6.1) come back from the log items kept for them beside the chain.
 3. **A call in flight.** An intent with no entry is a call that may have run. A run has at most one, since its calls are recorded one after another. For a server with the `journal` role, the Recorder sends the call again (J§5.4) and records the entry from the result. A refusal or no answer leaves it in doubt, since the call already went out unanswered. For any other server, or one no longer configured, it records the entry in doubt without sending it again. So it does when the Recorder was down longer than the participant has to remember the call (J§5.4).
 4. **A reversal in flight.** A reversal whose decision is logged, but whose `reversal` event isn't in the chain, is finished:
    - the Recorder adds a `recovered` event to the Reversal Record;
@@ -654,7 +657,7 @@ These are folded into [hatp-v0.1.md](hatp-v0.1.md), which points back here for t
 
 ## 14. Open issues
 
-1. **Dependency capture.** Participants can now declare `effect.uses`, and every link records its `source` (J§6.1). Still open: when, if ever, inferred links should replace the default, and how much evidence is enough, for example a matching ID versus any matching value.
+1. **Dependency capture.** Participants can declare `effect.uses`, and every link records its `source` (J§6.1). Settled in [#61](https://github.com/probita-ai/hatp/issues/61): only identifiers count as evidence, inferred links replace the default only by the Recorder's choice, recorded in the run header, and a reviewer can confirm one. Still open: whether a Recorder should learn from confirmations, for example by proposing an `effect.uses` declaration to the participant's operator.
 2. **Partial reversibility.** A refund minus a fee is modelled as `cost`. Effects that reverse only in part (a message recalled for internal recipients but not external ones) may need per-recipient undo.
 3. **Redo.** Reversing a reversal is out of scope; a corrective action is a new run.
 4. **Long windows.** Authority is now re-checked at reversal time (`undoAuthority`, J§8.4). Still open: whether a role change should also notify the people whose runs can still be reversed.

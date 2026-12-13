@@ -217,8 +217,46 @@ export type DependencySource = "declared" | "host" | "confirmed" | "inferred" | 
 export interface DependencyLink {
   entryId: string;
   source: DependencySource;
+  /** inferred and confirmed: the argument (a JSON Pointer) whose value matched an identifier from that entry (J§6.1). */
+  argument?: string;
   confirmedBy?: string;
   confirmedAt?: string;
+}
+
+/**
+ * Whether a string is specific enough to infer a dependency from (J§6.1): a URI, an email address, a token with
+ * letters and digits such as `D-881`, or a number of six or more digits. Dates, words and short values are not:
+ * matching any equal value would link calls that merely share a status or a day.
+ */
+export function isIdentifier(t: string): boolean {
+  if (t.length < 4 || t.length > 512 || /\s/.test(t)) return false;
+  if (/^\d{4}-\d{2}-\d{2}/.test(t) || /^\d{1,2}:\d{2}/.test(t)) return false;
+  if (t.includes("://")) return true;
+  if (/^[^@]+@[^@]+\.[^@]+$/.test(t)) return true;
+  if (/^\d+$/.test(t)) return t.length >= 6;
+  return /\d/.test(t) && /[A-Za-z]/.test(t);
+}
+
+/**
+ * Every identifier in a JSON value, with the JSON Pointer of the string it came from. Strings are split on
+ * whitespace and brackets, so an ID inside a sentence counts. `_meta` is skipped: it is protocol, not result.
+ */
+export function identifiersIn(value: unknown, limit = 2000): { id: string; at: string }[] {
+  const out: { id: string; at: string }[] = [];
+  const walk = (v: unknown, at: string, depth: number) => {
+    if (out.length >= limit || depth > 32) return;
+    if (typeof v === "string") {
+      for (const raw of v.split(/[\s,;()"'<>\[\]{}|]+/)) {
+        const t = raw.replace(/[.:!?]+$/, "");
+        if (isIdentifier(t) && !out.some((x) => x.id === t && x.at === at)) out.push({ id: t, at });
+      }
+    } else if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${at}/${i}`, depth + 1));
+    else if (v && typeof v === "object") {
+      for (const [k, x] of Object.entries(v)) if (k !== "_meta") walk(x, `${at}/${k.replace(/~/g, "~0").replace(/\//g, "~1")}`, depth + 1);
+    }
+  };
+  walk(value, "", 0);
+  return out;
 }
 
 export interface JournalEntry {
@@ -303,7 +341,21 @@ export type RunEvent =
   | ReversalEvent
   | { type: "remedy"; txnId: string; remedies: string; at: string; prevHash: string }
   | RemindedEvent
-  | ResolvedEvent;
+  | ResolvedEvent
+  | ConfirmedEvent;
+
+/**
+ * A reviewer confirmed an inferred link (J§6.1). The entry is never edited: readers apply this to it, so the link
+ * reads `confirmed`, with who confirmed it and when. It confirms that this link exists, not that there are no others.
+ */
+export interface ConfirmedEvent {
+  type: "confirmed";
+  entryId: string;
+  dependsOn: string;
+  by: string;
+  at: string;
+  prevHash: string;
+}
 
 /**
  * A reversal's reference in the run's chain (J§8.5): the Reversal Record's digest and each entry's outcome.
@@ -362,6 +414,8 @@ export interface RunHeader {
   purpose?: string;
   recorder: string;
   policyDigest?: string;
+  /** Set when this Recorder lets inferred links replace the default (J§6.1). Absent: they are recorded beside it. */
+  dependencies?: "inferred-replaces-default";
   startedAt: string;
 }
 
@@ -387,8 +441,8 @@ export function callDigest(c: { runId: string; entryId: string; tool: string; ar
 
 /** The digest the first item in a run's chain points back to: the header alone (J§6.2). */
 export function runHeaderDigest(h: RunHeader): string {
-  const { runId, agent, onBehalfOf, purpose, recorder, policyDigest, startedAt } = h;
-  return hashObject({ type: "hatp.journal.run", hatp: "0.3", runId, agent, onBehalfOf, purpose, recorder, policyDigest, startedAt });
+  const { runId, agent, onBehalfOf, purpose, recorder, policyDigest, dependencies, startedAt } = h;
+  return hashObject({ type: "hatp.journal.run", hatp: "0.3", runId, agent, onBehalfOf, purpose, recorder, policyDigest, dependencies, startedAt });
 }
 
 /** For a journal participant: the signed `execute` receipt it returns with a call's result (J§5.2). */
@@ -473,7 +527,9 @@ export type RecorderLogItem =
   | { kind: "closed"; runId: string; at: string }
   | { kind: "reversal"; runId: string; progress: ReversalProgress }
   /** A reversal's signed record, kept so a restarted Recorder can still report it (J§10.2). */
-  | { kind: "reversal-ended"; runId: string; reversalId: string; record: ReversalRecord; outcomes: Record<string, ReversalOutcome> };
+  | { kind: "reversal-ended"; runId: string; reversalId: string; record: ReversalRecord; outcomes: Record<string, ReversalOutcome> }
+  /** Identifiers an entry's result held, so a restarted Recorder still infers links to it (J§6.1). Not chained. */
+  | { kind: "ids"; runId: string; entryId: string; ids: string[] };
 
 /**
  * Durable Recorder log. Each item MUST be stored before the Recorder acts on it: an intent before the call is
@@ -542,6 +598,13 @@ export interface RecorderOptions {
   memory?: (agent: string) => "recorded" | "unrecorded" | "unknown";
   /** Keep call arguments in entries. Default true; `false` keeps only `callDigest` (J§6.1). */
   keepArguments?: boolean;
+  /**
+   * Links inferred from argument values that match an identifier an earlier call returned (J§6.1). `record`
+   * (default): they are recorded in place of that entry's default link, and the default still covers every other
+   * earlier entry. `replace-default`: when a call has inferred links, they are its only links. The choice is
+   * recorded in each run header.
+   */
+  inferredLinks?: "record" | "replace-default";
   /** Reversibility-gated autonomy (J§7). Without it, every call is forwarded. */
   autonomy?: {
     policy: AutonomyPolicy;
@@ -600,6 +663,10 @@ interface RunState {
   spent: Map<string, number>;
   /** How in-doubt entries turned out, by entryId (J§5.4). */
   resolved: Map<string, ResolvedEvent>;
+  /** Confirmed inferred links: entryId → the entries it depends on → the confirmation. */
+  confirmed: Map<string, Map<string, ConfirmedEvent>>;
+  /** Identifiers each entry's result and resource held, for inferring later calls' links (J§6.1). */
+  ids: Map<string, Set<string>>;
   /** The calls behind in-doubt entries, so `resolve` can send exactly the same call again. */
   intents: Map<string, CallIntent>;
   /** Set when the log failed after a call left: memory and log may disagree, so the run takes nothing more. */
@@ -627,10 +694,14 @@ type Forwarded =
   | { kind: "refused"; error: HatpError }
   | { kind: "in-doubt"; error: Error; attempts: number; why: string };
 
-/** An entry as it reads once its resolution, if any, is applied (J§5.4). */
-export function resolvedEntry(e: JournalEntry, r: ResolvedEvent | undefined): JournalEntry {
-  if (!r) return e;
-  return { ...e, outcome: r.outcome, reason: undefined, undo: r.undo, compensationToken: r.compensationToken, effect: r.effect, receipt: r.receipt ?? e.receipt, intake: r.intake };
+/** An entry as it reads once its resolution, if any, is applied (J§5.4), and confirmations of its links (J§6.1). */
+export function resolvedEntry(e: JournalEntry, r: ResolvedEvent | undefined, confirmed?: Map<string, ConfirmedEvent>): JournalEntry {
+  const out = r ? { ...e, outcome: r.outcome, reason: undefined, undo: r.undo, compensationToken: r.compensationToken, effect: r.effect, receipt: r.receipt ?? e.receipt, intake: r.intake } : e;
+  if (!confirmed?.size) return out;
+  return { ...out, dependsOn: out.dependsOn.map((l) => {
+    const c = l.source === "inferred" ? confirmed.get(l.entryId) : undefined;
+    return c ? { ...l, source: "confirmed" as const, confirmedBy: c.by, confirmedAt: c.at } : l;
+  }) };
 }
 
 const message = (e: unknown) => (e as Error)?.message ?? String(e);
@@ -734,7 +805,7 @@ export function createRecorder(opts: RecorderOptions) {
     return r;
   };
 
-  const newRun = (header: RunHeader): RunState => ({ header, entries: [], events: [], last: runHeaderDigest(header), queue: Promise.resolve(), timers: [], reversed: new Set(), spent: new Map(), resolved: new Map(), intents: new Map(), reminded: new Set() });
+  const newRun = (header: RunHeader): RunState => ({ header, entries: [], events: [], last: runHeaderDigest(header), queue: Promise.resolve(), timers: [], reversed: new Set(), spent: new Map(), resolved: new Map(), confirmed: new Map(), ids: new Map(), intents: new Map(), reminded: new Set() });
 
   /** Adds an entry or event to the run's chain, logging it first (J§6.4). */
   const append = <T extends JournalEntry | RunEvent>(run: RunState, item: T): T => {
@@ -751,13 +822,37 @@ export function createRecorder(opts: RecorderOptions) {
       const ev = item as RunEvent;
       run.events.push(ev);
       if (ev.type === "resolved") run.resolved.set(ev.entryId, ev);
+      if (ev.type === "confirmed") noteConfirmed(run, ev);
       if (ev.type === "reversal") { for (const [id, o] of Object.entries(ev.outcomes)) if (o === "reversed") run.reversed.add(id); noteReversed(run, ev.outcomes); credit(run.header.runId, ev); }
       if (ev.type === "reminded") for (const id of ev.entries) run.reminded.add(remindKey(id, ev.to, ev.reason));
     }
     return item;
   };
 
-  const view = (run: RunState, e: JournalEntry) => resolvedEntry(e, run.resolved.get(e.entryId));
+  const noteConfirmed = (run: RunState, ev: ConfirmedEvent) => {
+    const m = run.confirmed.get(ev.entryId) ?? new Map<string, ConfirmedEvent>();
+    m.set(ev.dependsOn, ev);
+    run.confirmed.set(ev.entryId, m);
+  };
+  const view = (run: RunState, e: JournalEntry) => resolvedEntry(e, run.resolved.get(e.entryId), run.confirmed.get(e.entryId));
+
+  /**
+   * Keeps the identifiers an entry's result and resource hold, so later calls can be linked to it (J§6.1). Logged
+   * apart from the chain: the Run Record never carries results.
+   */
+  const noteIds = (run: RunState, entryId: string, result: unknown, effect: Effect | undefined) => {
+    const ids = new Set(identifiersIn(result).map((x) => x.id));
+    if (effect?.resource) {
+      ids.add(effect.resource);
+      const last = effect.resource.split(/[/#?]/).filter(Boolean).at(-1);
+      if (last && isIdentifier(last)) ids.add(last);
+    }
+    if (!ids.size) return;
+    run.ids.set(entryId, ids);
+    try {
+      log({ kind: "ids", runId: run.header.runId, entryId, ids: [...ids] });
+    } catch { /* losing it only loses inference after a restart */ }
+  };
   const viewed = (run: RunState) => run.entries.map((e) => view(run, e));
 
   const count = (run: RunState, i: CallIntent) => {
@@ -890,15 +985,31 @@ export function createRecorder(opts: RecorderOptions) {
     return { undo, receipt, effect, compensationToken: undo.kind === "compensate" ? trusted?.compensationToken : undefined, problems };
   }
 
-  /** dependsOn (J§6.1): declared from effect.uses, then host links, else every earlier entry that ran or may have. */
-  function linksFor(run: RunState, effect: Effect | undefined, uses: string[] | undefined): { links: DependencyLink[]; problems: string[] } {
+  /**
+   * dependsOn (J§6.1): declared from effect.uses, then host links. Where neither said anything, every earlier
+   * entry that ran or may have: `inferred` where an argument holds an identifier that entry returned, `default`
+   * for the rest. Under `inferredLinks: "replace-default"`, inferred links, when there are any, stand alone.
+   */
+  function linksFor(run: RunState, effect: Effect | undefined, uses: string[] | undefined, args: Record<string, unknown>): { links: DependencyLink[]; problems: string[] } {
     const links: DependencyLink[] = [];
     const earlier = viewed(run);
     if (effect?.uses) {
       for (const prev of earlier) if (prev.effect?.resource && effect.uses.includes(prev.effect.resource)) links.push({ entryId: prev.entryId, source: "declared" });
     }
     for (const id of uses ?? []) if (!links.some((l) => l.entryId === id)) links.push({ entryId: id, source: "host" });
-    if (!effect?.uses && !uses) for (const prev of earlier) if (prev.outcome !== "not-run") links.push({ entryId: prev.entryId, source: "default" });
+    if (!effect?.uses && !uses) {
+      const found = new Map<string, string>();
+      for (const { id, at } of identifiersIn(args)) {
+        for (const prev of earlier) if (!found.has(prev.entryId) && run.ids.get(prev.entryId)?.has(id)) found.set(prev.entryId, at);
+      }
+      const replace = run.header.dependencies === "inferred-replaces-default" && found.size > 0;
+      for (const prev of earlier) {
+        if (prev.outcome === "not-run") continue;
+        const at = found.get(prev.entryId);
+        if (at !== undefined) links.push({ entryId: prev.entryId, source: "inferred", argument: at });
+        else if (!replace) links.push({ entryId: prev.entryId, source: "default" });
+      }
+    }
     const problems = links.filter((l) => !run.entries.some((p) => p.entryId === l.entryId)).map((l) => `dependsOn ${l.entryId}: no such earlier entry`);
     return { links, problems };
   }
@@ -916,7 +1027,7 @@ export function createRecorder(opts: RecorderOptions) {
       return { entry, error: f.error };
     }
     if (f.kind === "in-doubt") {
-      const { links, problems } = linksFor(run, undefined, uses);
+      const { links, problems } = linksFor(run, undefined, uses, i.arguments);
       const receipt = signObject<JournalReceipt>({ type: "hatp.receipt", txnId: i.runId, branchId: i.entryId, callDigest: i.callDigest, phase: "execute", outcome: "in-doubt", issuedAt: iso(), issuer: opts.id }, opts.signer);
       const entry = append(run, {
         ...base(run, i), outcome: "in-doubt", reason: `${f.why}; whether it took effect is unknown`,
@@ -928,7 +1039,7 @@ export function createRecorder(opts: RecorderOptions) {
     }
     const server = opts.servers(i.participant)!;
     const r = interpret(server, i, f.journal, late);
-    const { links, problems } = linksFor(run, r.effect, uses);
+    const { links, problems } = linksFor(run, r.effect, uses, i.arguments);
     const all = [...problems, ...r.problems];
     const entry = append(run, {
       ...base(run, i), dependsOn: links, undo: r.undo, compensationToken: r.compensationToken, effect: r.effect, receipt: r.receipt, approvals: i.approvals,
@@ -936,6 +1047,7 @@ export function createRecorder(opts: RecorderOptions) {
       recordedAt: iso(), prevHash: run.last,
     } satisfies JournalEntry);
     if (r.undo.kind === "compensate" && !r.effect?.version) unversioned.add(`${i.participant}#${i.tool}`);
+    noteIds(run, i.entryId, f.result, r.effect);
     remind(run, entry);
     return { entry, result: f.result };
   }
@@ -1027,6 +1139,7 @@ export function createRecorder(opts: RecorderOptions) {
       intake: r.problems.length ? { unresolved: true as const, problems: r.problems } : undefined, at: iso(), prevHash: run.last,
     } satisfies ResolvedEvent);
     if (r.undo.kind === "compensate" && !r.effect?.version) unversioned.add(`${e.participant}#${e.tool}`);
+    noteIds(run, entryId, f.result, r.effect);
     run.intents.delete(entryId);
     const entry = view(run, e);
     // Nobody has seen this entry as reversible yet: tell the principal now, not only before the window closes.
@@ -1332,6 +1445,7 @@ export function createRecorder(opts: RecorderOptions) {
       } else if (l.kind === "closed") run.closedAt = l.at;
       else if (l.kind === "reversal") progress.set(l.progress.reversalId, l.progress);
       else if (l.kind === "reversal-ended") ended.set(l.reversalId, l);
+      else if (l.kind === "ids") run.ids.set(l.entryId, new Set(l.ids));
       else if (l.kind === "item") {
         const it = l.item;
         if (it.prevHash !== run.last) throw new Error(`the hash chain breaks at ${(it as JournalEntry).entryId ?? it.type}`);
@@ -1348,6 +1462,7 @@ export function createRecorder(opts: RecorderOptions) {
         } else {
           run.events.push(it);
           if (it.type === "resolved") run.resolved.set(it.entryId, it);
+          if (it.type === "confirmed") noteConfirmed(run, it);
           if (it.type === "reviewed") run.reviewedAt = Date.parse(it.at);
           if (it.type === "reminded") for (const id of it.entries) run.reminded.add(remindKey(id, it.to, it.reason));
           if (it.type === "reversal") { for (const [id, o] of Object.entries(it.outcomes)) if (o === "reversed") run.reversed.add(id); noteReversed(run, it.outcomes); credit(runId, it); }
@@ -1373,7 +1488,7 @@ export function createRecorder(opts: RecorderOptions) {
     /** Opens a run for one agent and principal. The Recorder, not the agent, chooses the runId. */
     startRun(h: { agent: string; onBehalfOf?: string; purpose?: string; policyDigest?: string }): string {
       const runId = `run_${newTxnId().slice(4)}`;
-      const header: RunHeader = { runId, agent: h.agent, onBehalfOf: h.onBehalfOf, purpose: h.purpose, recorder: opts.id, policyDigest: policyDigest ?? h.policyDigest, startedAt: iso() };
+      const header: RunHeader = { runId, agent: h.agent, onBehalfOf: h.onBehalfOf, purpose: h.purpose, recorder: opts.id, policyDigest: policyDigest ?? h.policyDigest, ...(opts.inferredLinks === "replace-default" ? { dependencies: "inferred-replaces-default" as const } : {}), startedAt: iso() };
       log({ kind: "run", header });
       runs.set(runId, newRun(header));
       return runId;
@@ -1405,6 +1520,24 @@ export function createRecorder(opts: RecorderOptions) {
       const at = now();
       run.reviewedAt = at;
       return append(run, { type: "reviewed" as const, by, at: iso(at), prevHash: run.last });
+    },
+
+    /**
+     * A reviewer confirms that `entryId` used `dependsOn`, an inferred link (J§6.1). Chained as a `confirmed` event;
+     * the link then reads `confirmed`. Only a human confirms, and only an inferred link, once.
+     */
+    confirmLink(runId: string, c: { entryId: string; dependsOn: string; by: string }): Promise<ConfirmedEvent> {
+      const run = runOf(runId);
+      return enqueue(run, async () => {
+        usable(run);
+        if (typeof c?.by !== "string" || !isHuman(c.by)) throw new HatpError("PLAN_INVALID", "a link is confirmed by a human:// reviewer");
+        const e = run.entries.find((x) => x.entryId === c.entryId);
+        if (!e) throw new HatpError("PLAN_INVALID", `no entry ${c.entryId} in ${runId}`);
+        const link = view(run, e).dependsOn.find((l) => l.entryId === c.dependsOn);
+        if (link?.source === "confirmed") throw new HatpError("INVALID_STATE", `${c.entryId} → ${c.dependsOn} is already confirmed`);
+        if (link?.source !== "inferred") throw new HatpError("PLAN_INVALID", `${c.entryId} has no inferred link to ${c.dependsOn}`);
+        return append(run, { type: "confirmed" as const, entryId: c.entryId, dependsOn: c.dependsOn, by: c.by, at: iso(), prevHash: run.last } satisfies ConfirmedEvent);
+      });
     },
 
     /** Closes the run once its calls have been recorded, and returns the signed Run Record (J§6.2). */
@@ -1654,6 +1787,19 @@ export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; key
       if (ev.undo?.kind !== "unknown") problems.push(`${where}: undo ${ev.undo?.kind} needs the participant's receipt`);
       if (!recorderKey || !verifyObject(ev.receipt, recorderKey) || ev.receipt.callDigest !== e.callDigest) problems.push(`${where}: the Recorder's receipt does not verify`);
     } else participantReceipt(e, ev.receipt, where);
+  }
+
+  // 5. Confirmations (J§6.1): of an inferred link the entry carries, by a human, after the entry, once.
+  const confirmedOnce = new Set<string>();
+  for (const ev of record.events) {
+    if (ev.type !== "confirmed") continue;
+    const where = `confirmation of ${ev.entryId} → ${ev.dependsOn}`;
+    const e = record.entries.find((x) => x.entryId === ev.entryId);
+    if (!e?.dependsOn.some((l) => l.entryId === ev.dependsOn && l.source === "inferred")) problems.push(`${where}: no such inferred link`);
+    if (!ev.by?.startsWith("human://")) problems.push(`${where}: not confirmed by a human`);
+    if (confirmedOnce.has(`${ev.entryId}|${ev.dependsOn}`)) problems.push(`${where}: confirmed more than once`);
+    confirmedOnce.add(`${ev.entryId}|${ev.dependsOn}`);
+    if (e && (position.get(ev) ?? -1) < (position.get(e) ?? Infinity)) problems.push(`${where}: chained before the entry`);
   }
   return { ok: problems.length === 0, problems };
 }

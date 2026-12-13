@@ -427,6 +427,7 @@
       "properties": {
         "entryId": { "type": "string" },
         "source": { "enum": ["declared", "host", "confirmed", "inferred", "default"] },
+        "argument": { "type": "string", "description": "inferred: the JSON Pointer of the argument whose value matched an identifier that entry returned (J§6.1)." },
         "confirmedBy": { "$ref": "#/$defs/HumanAddress" },
         "confirmedAt": { "$ref": "#/$defs/Timestamp" }
       },
@@ -489,7 +490,7 @@
       "type": "object",
       "required": ["type", "at", "prevHash"],
       "properties": {
-        "type": { "enum": ["reviewed", "reversal", "remedy", "reminded", "resolved"] },
+        "type": { "enum": ["reviewed", "reversal", "remedy", "reminded", "resolved", "confirmed"] },
         "at": { "$ref": "#/$defs/Timestamp" },
         "prevHash": { "$ref": "#/$defs/Digest" },
         "by": { "$ref": "#/$defs/HumanAddress" },
@@ -503,7 +504,8 @@
         "recipient": { "type": "string", "description": "reminded: their address, when known." },
         "reason": { "enum": ["window", "resolved"], "description": "reminded: a window closing soon, or an in-doubt entry that turned out reversible (J§5.4)." },
         "entries": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "reminded: the entries it was about." },
-        "entryId": { "type": "string", "description": "resolved: the in-doubt entry this resolves (J§5.4)." },
+        "entryId": { "type": "string", "description": "resolved: the in-doubt entry this resolves (J§5.4). confirmed: the entry whose inferred link is confirmed (J§6.1)." },
+        "dependsOn": { "type": "string", "description": "confirmed: the earlier entry the confirmed link points to." },
         "outcome": { "const": "done", "description": "resolved: only the participant's result resolves an in-doubt entry (J§5.4)." },
         "undo": { "$ref": "#/$defs/EntryUndo" },
         "compensationToken": { "type": "string" },
@@ -516,7 +518,8 @@
         { "if": { "properties": { "type": { "const": "reversal" } } }, "then": { "required": ["reversalId", "recordDigest", "outcomes"] } },
         { "if": { "properties": { "type": { "const": "remedy" } } }, "then": { "required": ["txnId", "remedies"] } },
         { "if": { "properties": { "type": { "const": "reminded" } } }, "then": { "required": ["to", "reason", "entries"] } },
-        { "if": { "properties": { "type": { "const": "resolved" } } }, "then": { "required": ["entryId", "outcome", "undo", "receipt"] } }
+        { "if": { "properties": { "type": { "const": "resolved" } } }, "then": { "required": ["entryId", "outcome", "undo", "receipt"] } },
+        { "if": { "properties": { "type": { "const": "confirmed" } } }, "then": { "required": ["entryId", "dependsOn", "by"] } }
       ]
     },
     "RunRecord": {
@@ -532,6 +535,7 @@
         "purpose": { "type": "string" },
         "recorder": { "type": "string" },
         "policyDigest": { "$ref": "#/$defs/Digest" },
+        "dependencies": { "const": "inferred-replaces-default", "description": "Set when the Recorder lets inferred links replace the default (J§6.1). Covered by the header digest." },
         "startedAt": { "$ref": "#/$defs/Timestamp" },
         "closedAt": { "$ref": "#/$defs/Timestamp" },
         "entries": { "type": "array", "items": { "$ref": "#/$defs/JournalEntry" } },
