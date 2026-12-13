@@ -1,4 +1,5 @@
 // Core HATP v0.1 types. Mirrors spec/schemas/hatp.schema.json.
+import type { Disclosures } from "./sealing.ts";
 
 export type Tier = "hold" | "compensate" | "final";
 
@@ -83,6 +84,7 @@ export interface Branch {
   branchId: string;
   participant: string;
   tier: Tier;
+  /** `arguments` may be sealed (spec §8.6): `{ "sealed": digest }`, its value disclosed to this participant only. */
   operation: { tool: string; arguments: Record<string, unknown> };
   amount?: Money;
   /** Branches this one pays for. Its planned amount is their sum, and it states no `amount` of its own (spec §5.1). */
@@ -252,6 +254,11 @@ export interface PrepareRequest {
   planDigest: string;
   plan: Plan;
   leaseSeconds: number;
+  /**
+   * The values behind the plan's seals this recipient needs (spec §8.6): a participant gets its own branch's, a
+   * Human Gateway every branch's, so the approver sees them. Outside the plan digest.
+   */
+  disclosures?: Disclosures;
 }
 
 /** Ask a participant for its current vote on a branch that voted `pending` (spec §7.7). */
@@ -374,6 +381,8 @@ export interface TransactionRecord {
   events: TxnEvent[];
   issuer: string;
   signature?: Signature;
+  /** The values behind the plan's seals, by seal digest (spec §8.6). Outside the signature: erasing one leaves it valid. */
+  disclosures?: Disclosures;
 }
 
 /**

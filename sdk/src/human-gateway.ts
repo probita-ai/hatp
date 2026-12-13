@@ -16,6 +16,8 @@ import { setLongTimeout } from "./timers.ts";
 import type { LongTimer } from "./timers.ts";
 import { HatpError } from "./types.ts";
 import type { ReversalPlan } from "./journal.ts";
+import { disclosureProblem, isSealed, opened } from "./sealing.ts";
+import type { Disclosures } from "./sealing.ts";
 import type { Approval, ApprovalGroup, Assurance, Signature, CommitResult, Estimate, HatpCode, HumanCard, Money, Participant, PhaseRequest, Plan, PrepareRequest, Receipt, Routing, StatusRequest, TightenRequest, Vote, WebAuthnAssertion } from "./types.ts";
 
 /** Decision-relevant content, always rendered from the structured plan (spec §10.3). */
@@ -313,7 +315,7 @@ export function routingCheck(plan: Plan, group: ApprovalGroup): Pick<Routing, "a
   }
 }
 
-export function summarize(plan: Plan, group: ApprovalGroup): AskSummary {
+export function summarize(plan: Plan, group: ApprovalGroup, disclosures?: Disclosures): AskSummary {
   if ((plan as { hatp: string }).hatp === "0.3") return summarizeReversal(plan as unknown as ReversalPlan, group);
   // holds-first: the real held amounts are in the signed plan, so those are what the human sees.
   const held = (b: Plan["branches"][number]) => plan.holds?.branches[b.branchId]?.amount;
@@ -332,7 +334,7 @@ export function summarize(plan: Plan, group: ApprovalGroup): AskSummary {
     initiator: plan.initiator,
     deadline: plan.deadline,
     decideBy: group.decideBy,
-    lines: plan.branches.map((b) => ({ participant: b.participant, tool: b.operation.tool, arguments: b.operation.arguments, amount: shown(b), settles: b.settles, tier: b.tier })),
+    lines: plan.branches.map((b) => ({ participant: b.participant, tool: b.operation.tool, arguments: opened(b.operation.arguments, disclosures), amount: shown(b), settles: b.settles, tier: b.tier })),
     totals: sum(shown),
     maxTotals: sum(most),
     ...(plan.allowMultipleFinal ? { halfDone: halfDoneRisk(plan).map((r) => ({ ifFails: step(r.ifFails), leavesDone: r.leavesDone.map(step) })) } : {}),
@@ -626,6 +628,12 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
   async function decideVote(req: PrepareRequest): Promise<Vote> {
     const no = (code: string, message: string, routing?: Routing): Vote => ({ vote: "no", reason: { code, message }, receipt: receipt("prepare", req, "no", { code, routing }) });
     if (planDigest(req.plan) !== req.planDigest) return no("PLAN_MISMATCH", "plan digest does not match plan");
+    // A human approves only what they can see: every sealed value must be disclosed to the gateway (spec §8.6).
+    for (const b of (req.plan as Plan).branches ?? []) {
+      const a = b.operation?.arguments;
+      const problem = isSealed(a) ? disclosureProblem(a.sealed, req.disclosures?.[a.sealed]) : undefined;
+      if (problem) return no("PLAN_MISMATCH", `branch ${b.branchId}'s arguments are sealed: ${problem}`);
+    }
     let group: ApprovalGroup;
     let candidates: string[];
     let routing: Routing;
@@ -655,7 +663,7 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
     };
     inflight.set(key, { ctl: txnCtl, reschedule });
     const roleAddress = group.address.split("?")[0];
-    const summary = summarize(req.plan, group);
+    const summary = summarize(req.plan, group, req.disclosures);
 
     reschedule();
     const { approvals, rejected } = await askUntilDecided<Approval>({

@@ -6,6 +6,8 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { hashObject, newTxnId, signObject, verifyObject } from "./crypto.ts";
 import type { KeyRing, Signer } from "./crypto.ts";
 import { setLongTimeout } from "./timers.ts";
+import { MemoryVault, disclosureProblem, isSealed, opened, seal, sealsIn, withoutDisclosures } from "./sealing.ts";
+import type { Disclosures, Sealed, Vault } from "./sealing.ts";
 import type { LongTimer } from "./timers.ts";
 import { actionDigest } from "./actions.ts";
 import type { ActionApproval, AskApproveRequest, AskApproveResult } from "./actions.ts";
@@ -343,6 +345,10 @@ export function identifiersIn(value: unknown, limit = 2000): { id: string; at: s
   return out;
 }
 
+/**
+ * One journaled call (J§6.1). In a sealing Recorder's records and log (J§6.5), `arguments`, `effect`, `approvals`
+ * and `preview` are each `{ sealed }` in place of their value; `opened` reads one back through the disclosures.
+ */
 export interface JournalEntry {
   type: "hatp.journal.entry";
   runId: string;
@@ -430,7 +436,24 @@ export type RunEvent =
   | { type: "remedy"; txnId: string; remedies: string; at: string; prevHash: string }
   | RemindedEvent
   | ResolvedEvent
-  | ConfirmedEvent;
+  | ConfirmedEvent
+  | ErasedEvent;
+
+/**
+ * Sealed values were erased (J§6.5): their disclosures are gone from the vault and from every record issued
+ * since. The seals stay in the chain, so it still verifies; this event says why their values are missing.
+ */
+export interface ErasedEvent {
+  type: "erased";
+  /** The entries whose sealed values were erased. */
+  entries: string[];
+  /** Every seal digest erased, from those entries and their resolutions. */
+  seals: string[];
+  /** Who asked: the data subject, or whoever acts for them. A pseudonymous identifier, like every identity here. */
+  by: string;
+  at: string;
+  prevHash: string;
+}
 
 /**
  * A reviewer confirmed an inferred link (J§6.1). The entry is never edited: readers apply this to it, so the link
@@ -522,6 +545,11 @@ export interface RunRecord extends RunHeader {
   spend?: { perRun: Money[]; returned?: Money[] };
   issuedAt: string;
   signature?: Signature;
+  /**
+   * The values behind the record's seals, by seal digest (J§6.5). Outside the signature and the chain: a record
+   * with fewer of them, or none, still verifies. An erased value is never disclosed again.
+   */
+  disclosures?: Disclosures;
 }
 
 /** `"sha256:" + base64url(SHA-256(JCS({ runId, entryId, tool, arguments })))` (J§5.2). */
@@ -637,7 +665,7 @@ export type RecorderLogItem =
   /** A reversal's signed record, kept so a restarted Recorder can still report it (J§10.2). */
   | { kind: "reversal-ended"; runId: string; reversalId: string; record: ReversalRecord; outcomes: Record<string, ReversalOutcome> }
   /** Identifiers an entry's result held, so a restarted Recorder still infers links to it (J§6.1). Not chained. */
-  | { kind: "ids"; runId: string; entryId: string; ids: string[] };
+  | { kind: "ids"; runId: string; entryId: string; ids: string[] | Sealed };
 
 /**
  * Durable Recorder log. Each item MUST be stored before the Recorder acts on it: an intent before the call is
@@ -755,6 +783,13 @@ export interface RecorderOptions {
   };
   /** Durable log, so a restarted Recorder can `recover` its runs (J§6.4). `RecorderFileLog` writes one. */
   log?: RecorderLog;
+  /**
+   * Seal personal values (J§6.5): each entry's `arguments`, `effect`, `approvals` and `preview`, and a resolution's
+   * `effect`, are chained as salted digests and kept in `vault`, so `erase` can delete them later while the chain
+   * still verifies. The log keeps only seals. With a log, the vault must be durable too (`DirectoryVault`):
+   * a restarted Recorder reads values back from it.
+   */
+  seal?: { vault?: Vault };
   now?: () => number;
 }
 
@@ -784,6 +819,15 @@ interface RunState {
   intents: Map<string, CallIntent>;
   /** Set when the log failed after a call left: memory and log may disagree, so the run takes nothing more. */
   broken?: string;
+  /**
+   * Every entry and event in the form the chain covers, in chain order: with sealed values as seals (J§6.5). Without
+   * sealing, the same items as `entries` and `events`.
+   */
+  chain: (JournalEntry | RunEvent)[];
+  /** Seal digests erased from this run. */
+  erased: Set<string>;
+  /** Seals kept in the log beside the chain, by entry: its intent's and its identifiers'. Erased with the entry. */
+  unchained: Map<string, string[]>;
 }
 
 /** A reversal this Recorder planned, as `reversal(id)` reports it. */
@@ -918,18 +962,53 @@ export function createRecorder(opts: RecorderOptions) {
     return r;
   };
 
-  const newRun = (header: RunHeader): RunState => ({ header, entries: [], events: [], last: runHeaderDigest(header), queue: Promise.resolve(), timers: [], reversed: new Set(), spent: new Map(), resolved: new Map(), confirmed: new Map(), ids: new Map(), intents: new Map(), reminded: new Set() });
+  const newRun = (header: RunHeader): RunState => ({ header, entries: [], events: [], last: runHeaderDigest(header), queue: Promise.resolve(), timers: [], reversed: new Set(), spent: new Map(), resolved: new Map(), confirmed: new Map(), ids: new Map(), intents: new Map(), reminded: new Set(), chain: [], erased: new Set(), unchained: new Map() });
 
-  /** Adds an entry or event to the run's chain, logging it first (J§6.4). */
+  // Sealing (J§6.5): which fields of an item are personal values, chained as seals and kept in the vault.
+  const vault: Vault | undefined = opts.seal ? (opts.seal.vault ?? new MemoryVault()) : undefined;
+  if (opts.seal && opts.log && !opts.seal.vault) throw new HatpError("PLAN_INVALID", "a Recorder with a log and sealing needs a durable vault: a restart reads values back from it");
+  const sealedFields = (item: { type: string }): string[] =>
+    item.type === "hatp.journal.entry" ? ["arguments", "effect", "approvals", "preview"] : item.type === "resolved" ? ["effect"] : [];
+  /** The item as the chain covers it: each sealable field present replaced by a seal, its value put in the vault. */
+  const sealItem = <T extends object>(item: T, fields: string[]): T => {
+    if (!vault) return item;
+    const out = { ...item } as Record<string, unknown>;
+    for (const f of fields) {
+      if (out[f] === undefined || isSealed(out[f])) continue;
+      const s = seal(out[f]);
+      vault.put(s.seal.sealed, s.disclosure);
+      out[f] = s.seal;
+    }
+    return out as T;
+  };
+  /** The item with what the vault still holds put back. An erased value stays a seal. */
+  const noteUnchained = (run: RunState, entryId: string, item: object) => {
+    const seals = sealsIn(item);
+    if (seals.length) run.unchained.set(entryId, [...(run.unchained.get(entryId) ?? []), ...seals]);
+  };
+  const openItem = <T extends object>(item: T): T => {
+    if (!vault) return item;
+    const out = { ...item } as Record<string, unknown>;
+    for (const [k, v] of Object.entries(out)) {
+      if (!isSealed(v)) continue;
+      const d = vault.get(v.sealed);
+      if (d && !disclosureProblem(v.sealed, d)) out[k] = d.value;
+    }
+    return out as T;
+  };
+
+  /** Adds an entry or event to the run's chain, logging it first (J§6.4). Sealed values go to the vault first. */
   const append = <T extends JournalEntry | RunEvent>(run: RunState, item: T): T => {
+    const chained = sealItem(item, sealedFields(item));
     try {
-      log({ kind: "item", runId: run.header.runId, item });
+      log({ kind: "item", runId: run.header.runId, item: chained });
     } catch (e) {
       // What happened is now in neither the log nor the chain. Carrying on would reuse this seq for another call.
       run.broken = `the log failed while recording ${(item as JournalEntry).entryId ?? item.type}: ${message(e)}; restart the Recorder and recover from its log`;
       throw e;
     }
-    run.last = hashObject(item);
+    run.last = hashObject(chained);
+    run.chain.push(chained);
     if (item.type === "hatp.journal.entry") run.entries.push(item as JournalEntry);
     else {
       const ev = item as RunEvent;
@@ -938,8 +1017,42 @@ export function createRecorder(opts: RecorderOptions) {
       if (ev.type === "confirmed") noteConfirmed(run, ev);
       if (ev.type === "reversal") { for (const [id, o] of Object.entries(ev.outcomes)) if (o === "reversed") run.reversed.add(id); noteReversed(run, ev.outcomes); credit(run.header.runId, ev); }
       if (ev.type === "reminded") for (const id of ev.entries) run.reminded.add(remindKey(id, ev.to, ev.reason));
+      if (ev.type === "erased") forget(run, ev);
     }
     return item;
+  };
+
+  /**
+   * After an `erased` event is chained (J§6.5): the values leave the vault and memory. What was sealed reads as its
+   * seal from now on; the entry's identifiers and its retry intent go too.
+   */
+  const forget = (run: RunState, ev: ErasedEvent) => {
+    for (const d of ev.seals) {
+      run.erased.add(d);
+      vault?.delete(d);
+    }
+    const gone = new Set(ev.seals);
+    const reseal = <T extends object>(plain: T, chained: T): T => {
+      const out = { ...plain } as Record<string, unknown>;
+      for (const [k, v] of Object.entries(chained)) if (isSealed(v) && gone.has(v.sealed)) out[k] = v;
+      return out as T;
+    };
+    for (const id of ev.entries) {
+      const i = run.entries.findIndex((e) => e.entryId === id);
+      const c = run.chain.find((x) => (x as JournalEntry).type === "hatp.journal.entry" && (x as JournalEntry).entryId === id);
+      if (i >= 0 && c) run.entries[i] = reseal(run.entries[i], c as JournalEntry);
+      const r = run.resolved.get(id);
+      const rc = run.chain.find((x) => x.type === "resolved" && x.entryId === id);
+      if (r && rc) {
+        const now2 = reseal(r, rc as ResolvedEvent);
+        run.resolved.set(id, now2);
+        run.events[run.events.indexOf(r)] = now2;
+      }
+      run.ids.delete(id);
+      run.intents.delete(id);
+      for (const d of run.unchained.get(id) ?? []) vault?.delete(d);
+      run.unchained.delete(id);
+    }
   };
 
   const noteConfirmed = (run: RunState, ev: ConfirmedEvent) => {
@@ -963,7 +1076,9 @@ export function createRecorder(opts: RecorderOptions) {
     if (!ids.size) return;
     run.ids.set(entryId, ids);
     try {
-      log({ kind: "ids", runId: run.header.runId, entryId, ids: [...ids] });
+      const item = { kind: "ids" as const, runId: run.header.runId, entryId, ids: sealItem({ ids: [...ids] }, ["ids"]).ids };
+      noteUnchained(run, entryId, item);
+      log(item);
     } catch { /* losing it only loses inference after a restart */ }
   };
   const viewed = (run: RunState) => run.entries.map((e) => view(run, e));
@@ -1235,7 +1350,9 @@ export function createRecorder(opts: RecorderOptions) {
 
     // The intent is logged before the call leaves (J§6.4): after a crash, the Recorder knows it may have run.
     const intent: CallIntent = { runId, entryId, seq, participant: c.participant, tool: c.tool, arguments: c.arguments, callDigest: digest, approvals, ...(preview ? { preview } : {}), amount: verdict?.amount, at: iso() };
-    log({ kind: "intent", intent });
+    const logged = sealItem(intent, ["arguments", "approvals", "preview"]);
+    noteUnchained(run, entryId, logged);
+    log({ kind: "intent", intent: logged });
     count(run, intent);
     const f = await forward(server, intent);
     const { entry, result, error } = settle(run, intent, f, c.uses);
@@ -1556,7 +1673,17 @@ export function createRecorder(opts: RecorderOptions) {
       if (l?.returned) back.set(l.currency, (back.get(l.currency) ?? 0) + l.returned);
     }
     const spend = run.spent.size ? { perRun: [...run.spent].map(([currency, value]) => ({ value, currency })), ...(back.size ? { returned: [...back].map(([currency, value]) => ({ value, currency })) } : {}) } : undefined;
-    return signObject<RunRecord>({ type: "hatp.journal.run", hatp: "0.3", ...run.header, closedAt: run.closedAt, entries: run.entries, events: run.events, spend, issuedAt: iso() }, opts.signer);
+    const record = { type: "hatp.journal.run" as const, hatp: "0.3" as const, ...run.header, closedAt: run.closedAt, issuedAt: iso(), spend };
+    if (!vault) return signObject<RunRecord>({ ...record, entries: run.entries, events: run.events }, opts.signer);
+    // Sealed (J§6.5): the record carries the chain's own items, signed as they are, and the values beside them.
+    const entries = run.chain.filter((x): x is JournalEntry => x.type === "hatp.journal.entry");
+    const events = run.chain.filter((x): x is RunEvent => x.type !== "hatp.journal.entry");
+    const disclosures: Disclosures = {};
+    for (const d of sealsIn(run.chain)) {
+      const v = run.erased.has(d) ? undefined : vault.get(d);
+      if (v) disclosures[d] = v;
+    }
+    return { ...signObject<RunRecord>({ ...record, entries, events }, opts.signer), disclosures };
   }
 
   /**
@@ -1576,21 +1703,28 @@ export function createRecorder(opts: RecorderOptions) {
     for (const l of lines) {
       if (l.kind === "intent") {
         if (intents.has(l.intent.entryId)) throw new Error(`two intents for ${l.intent.entryId}`);
-        intents.set(l.intent.entryId, l.intent);
-        count(run, l.intent);
+        noteUnchained(run, l.intent.entryId, l.intent);
+        const intent = openItem(l.intent);
+        intents.set(l.intent.entryId, intent);
+        count(run, intent);
       } else if (l.kind === "closed") run.closedAt = l.at;
       else if (l.kind === "reversal") progress.set(l.progress.reversalId, l.progress);
       else if (l.kind === "reversal-ended") ended.set(l.reversalId, l);
-      else if (l.kind === "ids") run.ids.set(l.entryId, new Set(l.ids));
-      else if (l.kind === "item") {
-        const it = l.item;
-        if (it.prevHash !== run.last) throw new Error(`the hash chain breaks at ${(it as JournalEntry).entryId ?? it.type}`);
-        run.last = hashObject(it);
+      else if (l.kind === "ids") {
+        noteUnchained(run, l.entryId, l);
+        const open = isSealed(l.ids) ? vault?.get(l.ids.sealed)?.value : l.ids;
+        if (Array.isArray(open)) run.ids.set(l.entryId, new Set(open as string[]));
+      } else if (l.kind === "item") {
+        const chained = l.item;
+        if (chained.prevHash !== run.last) throw new Error(`the hash chain breaks at ${(chained as JournalEntry).entryId ?? chained.type}`);
+        run.last = hashObject(chained);
+        run.chain.push(chained);
+        const it = openItem(chained);
         if (it.type === "hatp.journal.entry") {
           if (it.seq !== run.entries.length + 1 || it.entryId !== `e${it.seq}` || it.runId !== runId) throw new Error(`entry ${it.entryId} is out of seq`);
           const i = intents.get(it.entryId);
           // A call that went out was logged as an intent first; its entry must be for exactly that call.
-          if (i && (i.callDigest !== it.callDigest || i.participant !== it.participant || i.tool !== it.tool || callDigest({ runId, entryId: it.entryId, tool: it.tool, arguments: i.arguments }) !== it.callDigest)) {
+          if (i && (i.callDigest !== it.callDigest || i.participant !== it.participant || i.tool !== it.tool || (!isSealed(i.arguments) && callDigest({ runId, entryId: it.entryId, tool: it.tool, arguments: i.arguments }) !== it.callDigest))) {
             throw new Error(`entry ${it.entryId} doesn't match the call logged for it`);
           }
           if (!i && it.outcome !== "not-run") throw new Error(`entry ${it.entryId} ran, but no call was logged for it`);
@@ -1602,6 +1736,11 @@ export function createRecorder(opts: RecorderOptions) {
           if (it.type === "reviewed") run.reviewedAt = Date.parse(it.at);
           if (it.type === "reminded") for (const id of it.entries) run.reminded.add(remindKey(id, it.to, it.reason));
           if (it.type === "reversal") { for (const [id, o] of Object.entries(it.outcomes)) if (o === "reversed") run.reversed.add(id); noteReversed(run, it.outcomes); credit(runId, it); }
+          if (it.type === "erased") {
+            // Deleting again is harmless, and finishes an erasure a crash interrupted after it was logged.
+            forget(run, it);
+            for (const id of it.entries) intents.delete(id);
+          }
         }
       }
     }
@@ -1673,6 +1812,41 @@ export function createRecorder(opts: RecorderOptions) {
         if (link?.source === "confirmed") throw new HatpError("INVALID_STATE", `${c.entryId} → ${c.dependsOn} is already confirmed`);
         if (link?.source !== "inferred") throw new HatpError("PLAN_INVALID", `${c.entryId} has no inferred link to ${c.dependsOn}`);
         return append(run, { type: "confirmed" as const, entryId: c.entryId, dependsOn: c.dependsOn, by: c.by, at: iso(), prevHash: run.last } satisfies ConfirmedEvent);
+      });
+    },
+
+    /**
+     * Erases the sealed values of entries (J§6.5): their arguments, effects, approvals and previews, in the chain
+     * and in the log, and the identifiers kept for them. Chains an `erased` event first, then deletes the values
+     * from the vault. The chain still verifies; the values never come back. Refused for an entry whose undo window
+     * is open, that is in doubt, or that an unfinished reversal holds: those still need what it says.
+     */
+    erase(runId: string, c: { entries: string[]; by: string }): Promise<ErasedEvent> {
+      const run = runOf(runId);
+      return enqueue(run, async () => {
+        usable(run);
+        if (!vault) throw new HatpError("NOT_SUPPORTED", "this Recorder doesn't seal values, so it can't erase them (J§6.5)");
+        if (typeof c?.by !== "string" || !isHuman(c.by)) throw new HatpError("PLAN_INVALID", "erase needs the human:// address of who asked for it");
+        const ids = [...new Set(c.entries ?? [])];
+        if (!ids.length) throw new HatpError("PLAN_INVALID", "erase needs at least one entry");
+        const seals: string[] = [];
+        for (const id of ids) {
+          const e = run.entries.find((x) => x.entryId === id);
+          if (!e) throw new HatpError("PLAN_INVALID", `no entry ${id} in ${runId}`);
+          const v = view(run, e);
+          if (v.outcome === "in-doubt") throw new HatpError("INVALID_STATE", `${id} is in doubt: resolve it before erasing it`);
+          if (reversing.has(`${runId}/${id}`)) throw new HatpError("INVALID_STATE", `${id} is held by an unfinished reversal`);
+          if (v.undo?.kind === "compensate" && v.undo.undoBy && !run.reversed.has(id) && Date.parse(v.undo.undoBy) > now()) {
+            throw new HatpError("INVALID_STATE", `${id} can still be undone until ${v.undo.undoBy}: erase it after that, or reverse it first`);
+          }
+          for (const x of run.chain) {
+            if ((x.type === "hatp.journal.entry" || x.type === "resolved") && x.entryId === id) {
+              for (const d of sealsIn(x)) if (!run.erased.has(d)) seals.push(d);
+            }
+          }
+        }
+        if (!seals.length && ids.every((id) => !run.unchained.has(id))) throw new HatpError("INVALID_STATE", `nothing left to erase in ${ids.join(", ")}`);
+        return append(run, { type: "erased" as const, entries: ids, seals, by: c.by, at: iso(), prevHash: run.last } satisfies ErasedEvent);
       });
     },
 
@@ -1849,11 +2023,12 @@ export function previewProblem(p: Preview, c: { participant: string; callDigest:
  * entries and events, call digests, participant receipts, and dependency links. `keyring` holds participants'
  * keys; without a key, an entry's receipt can't be checked and is reported.
  */
-export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; keyring?: KeyRing }): { ok: boolean; problems: string[] } {
+export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; keyring?: KeyRing; withheld?: boolean }): { ok: boolean; problems: string[] } {
   const problems: string[] = [];
   if (record.type !== "hatp.journal.run" || record.hatp !== "0.3") problems.push("not a 0.3 Run Record");
   const recorderKey = o.recorderKeys.find((k) => k.kid === record.signature?.kid);
-  if (!recorderKey || !keyOwnedBy(recorderKey.kid, record.recorder) || !verifyObject(record, recorderKey)) problems.push("the Recorder's signature does not verify");
+  // The signature covers the record without its disclosures (J§6.5).
+  if (!recorderKey || !keyOwnedBy(recorderKey.kid, record.recorder) || !verifyObject(withoutDisclosures(record), recorderKey)) problems.push("the Recorder's signature does not verify");
 
   // 1. Gap-free seq, entries in order and in this run.
   record.entries.forEach((e, i) => {
@@ -1877,7 +2052,32 @@ export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; key
   if (walked.length !== items.length) problems.push(`the hash chain covers ${walked.length} of ${items.length} items: something was removed, changed or reordered`);
   const chainedEntries = walked.filter((x): x is JournalEntry => (x as JournalEntry).type === "hatp.journal.entry");
   if (chainedEntries.some((e, i) => e.seq !== i + 1)) problems.push("entries are chained out of seq order");
-  const position = new Map(walked.map((x, i) => [x, i]));
+  const position = new Map<object, number>(walked.map((x, i) => [x, i]));
+
+  // Sealed values (J§6.5): each disclosure opens a seal in the chain, and nothing erased is disclosed again. Every
+  // other seal needs its disclosure, unless the record was shared with values withheld. The checks below read the
+  // values a disclosure opens; one that needs a value still sealed is skipped, since there is nothing to check.
+  const erasedSeals = new Map<string, number>();
+  for (const ev of record.events) if (ev.type === "erased") for (const d of ev.seals ?? []) erasedSeals.set(d, position.get(ev) ?? -1);
+  const sealedAt = new Map<string, { item: JournalEntry | RunEvent; field: string }>();
+  for (const it of items) for (const [field, v] of Object.entries(it)) if (isSealed(v)) sealedAt.set(v.sealed, { item: it, field });
+  for (const [d, disclosure] of Object.entries(record.disclosures ?? {})) {
+    if (!sealedAt.has(d)) problems.push(`disclosure ${d}: no seal in the chain`);
+    else if (disclosureProblem(d, disclosure)) problems.push(`disclosure ${d}: ${disclosureProblem(d, disclosure)}`);
+    if (erasedSeals.has(d)) problems.push(`disclosure ${d}: disclosed after it was erased`);
+  }
+  for (const [d, { item, field }] of sealedAt) {
+    if (erasedSeals.has(d) || record.disclosures?.[d] || o.withheld) continue;
+    problems.push(`${(item as JournalEntry).entryId ?? item.type}${item.type === "resolved" ? " resolution" : ""}: ${field} is sealed, neither disclosed nor erased`);
+  }
+  const open = <T extends object>(it: T): T => {
+    const out = { ...it } as Record<string, unknown>;
+    for (const [k, v] of Object.entries(out)) out[k] = opened(v, record.disclosures);
+    position.set(out, position.get(it) ?? -1);
+    return out as T;
+  };
+  const entries = record.entries.map(open);
+  const events = record.events.map(open);
 
   // A participant's receipt: issued by the participant, signed with its own key, for exactly this call.
   const participantReceipt = (e: JournalEntry, r: JournalReceipt, where: string) => {
@@ -1893,19 +2093,21 @@ export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; key
       if (deviation) problems.push(`${where}: a deviation without a preview`);
       return;
     }
+    if (isSealed(e.preview)) return; // erased or withheld: nothing to check it against
     const problem = previewProblem(e.preview, { participant: e.participant, callDigest: e.callDigest, runId: e.runId, entryId: e.entryId, keyring: o.keyring });
     if (problem) problems.push(`${where}: preview ${problem}`);
     if (e.outcome === "not-run" || e.outcome === "in-doubt") {
       if (deviation) problems.push(`${where}: a deviation for a call with no effect`);
       return;
     }
+    if (isSealed(effect)) return;
     if (JSON.stringify(previewDeviation(e.preview, effect)) !== JSON.stringify(deviation)) problems.push(`${where}: the deviation doesn't match the preview and the effect`);
   };
 
   // 3. Each entry: its call digest, its receipt, its links.
   const seen = new Set<string>();
-  for (const e of record.entries) {
-    if (e.arguments && callDigest({ runId: e.runId, entryId: e.entryId, tool: e.tool, arguments: e.arguments }) !== e.callDigest) problems.push(`entry ${e.entryId}: arguments don't match callDigest`);
+  for (const e of entries) {
+    if (e.arguments && !isSealed(e.arguments) && callDigest({ runId: e.runId, entryId: e.entryId, tool: e.tool, arguments: e.arguments }) !== e.callDigest) problems.push(`entry ${e.entryId}: arguments don't match callDigest`);
     const r = e.receipt;
     if (e.outcome === "not-run") {
       // Held by the policy: it never reached a participant, so it may carry nothing that claims it ran.
@@ -1939,10 +2141,10 @@ export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; key
 
   // 4. Resolutions (J§5.4): one per in-doubt entry, after it in the chain, carrying the participant's own answer.
   const resolvedOnce = new Set<string>();
-  for (const ev of record.events) {
+  for (const ev of events) {
     if (ev.type !== "resolved") continue;
     const where = `resolution of ${ev.entryId}`;
-    const e = record.entries.find((x) => x.entryId === ev.entryId);
+    const e = entries.find((x) => x.entryId === ev.entryId);
     if (!e || e.outcome !== "in-doubt") { problems.push(`${where}: no in-doubt entry ${ev.entryId}`); continue; }
     if (resolvedOnce.has(ev.entryId)) problems.push(`${where}: resolved more than once`);
     resolvedOnce.add(ev.entryId);
@@ -1954,21 +2156,34 @@ export function verifyRunRecord(record: RunRecord, o: { recorderKeys: Jwk[]; key
       if (!recorderKey || !verifyObject(ev.receipt, recorderKey) || ev.receipt.callDigest !== e.callDigest) problems.push(`${where}: the Recorder's receipt does not verify`);
     } else participantReceipt(e, ev.receipt, where);
     if (e.preview) {
-      if (JSON.stringify(previewDeviation(e.preview, ev.effect)) !== JSON.stringify(ev.deviation)) problems.push(`${where}: the deviation doesn't match the preview and the effect`);
+      if (!isSealed(e.preview) && !isSealed(ev.effect) && JSON.stringify(previewDeviation(e.preview, ev.effect)) !== JSON.stringify(ev.deviation)) problems.push(`${where}: the deviation doesn't match the preview and the effect`);
     } else if (ev.deviation) problems.push(`${where}: a deviation without a preview`);
   }
 
   // 5. Confirmations (J§6.1): of an inferred link the entry carries, by a human, after the entry, once.
   const confirmedOnce = new Set<string>();
-  for (const ev of record.events) {
+  for (const ev of events) {
     if (ev.type !== "confirmed") continue;
     const where = `confirmation of ${ev.entryId} → ${ev.dependsOn}`;
-    const e = record.entries.find((x) => x.entryId === ev.entryId);
+    const e = entries.find((x) => x.entryId === ev.entryId);
     if (!e?.dependsOn.some((l) => l.entryId === ev.dependsOn && l.source === "inferred")) problems.push(`${where}: no such inferred link`);
     if (!ev.by?.startsWith("human://")) problems.push(`${where}: not confirmed by a human`);
     if (confirmedOnce.has(`${ev.entryId}|${ev.dependsOn}`)) problems.push(`${where}: confirmed more than once`);
     confirmedOnce.add(`${ev.entryId}|${ev.dependsOn}`);
     if (e && (position.get(ev) ?? -1) < (position.get(e) ?? Infinity)) problems.push(`${where}: chained before the entry`);
+  }
+
+  // 6. Erasures (J§6.5): each names seals of the entries it lists, chained before it, and someone who asked.
+  for (const ev of events) {
+    if (ev.type !== "erased") continue;
+    const where = `erasure at ${ev.at}`;
+    if (!ev.by?.startsWith("human://")) problems.push(`${where}: not asked for by a human`);
+    for (const d of ev.seals ?? []) {
+      const s = sealedAt.get(d);
+      const id = (s?.item as JournalEntry | undefined)?.entryId;
+      if (!s || !id || !ev.entries?.includes(id)) problems.push(`${where}: ${d} is not a seal of the entries it erases`);
+      else if ((position.get(s.item) ?? Infinity) > (position.get(ev) ?? -1)) problems.push(`${where}: erases ${d} before it was chained`);
+    }
   }
   return { ok: problems.length === 0, problems };
 }

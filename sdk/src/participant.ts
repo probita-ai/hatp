@@ -2,6 +2,7 @@
 import { plannedAmount, withTolerance } from "./amounts.ts";
 import type { FencingGuard } from "./locks.ts";
 import { planDigest, signObject, verifyObject } from "./crypto.ts";
+import { disclosureProblem, isSealed } from "./sealing.ts";
 import type { Signer } from "./crypto.ts";
 import { HatpError } from "./types.ts";
 import type {
@@ -138,8 +139,16 @@ export function createResourceParticipant(opts: ResourceParticipantOptions): Par
 
   function context(req: PrepareRequest): { branch: Branch; handler: OperationHandler } {
     if (planDigest(req.plan) !== req.planDigest) throw new HatpError("PLAN_MISMATCH", "plan digest does not match plan");
-    const branch = req.plan.branches.find((b) => b.branchId === req.branchId);
-    if (!branch || branch.participant !== opts.id) throw new HatpError("TXN_UNKNOWN", `branch ${req.branchId} is not addressed to ${opts.id}`);
+    const planned = req.plan.branches.find((b) => b.branchId === req.branchId);
+    if (!planned || planned.participant !== opts.id) throw new HatpError("TXN_UNKNOWN", `branch ${req.branchId} is not addressed to ${opts.id}`);
+    // Sealed arguments (spec §8.6): the digest covers the seal, and the request discloses the value to this branch.
+    let branch = planned;
+    const args = planned.operation.arguments;
+    if (isSealed(args)) {
+      const problem = disclosureProblem(args.sealed, req.disclosures?.[args.sealed]);
+      if (problem) throw new HatpError("PLAN_MISMATCH", `branch ${req.branchId}'s arguments are sealed: ${problem}`);
+      branch = { ...planned, operation: { ...planned.operation, arguments: req.disclosures![args.sealed].value as Record<string, unknown> } };
+    }
     const handler = opts.operations[branch.operation.tool];
     if (!handler) throw new HatpError("NOT_SUPPORTED", `operation ${branch.operation.tool}`);
     if (handler.tier !== branch.tier) throw new HatpError("NOT_SUPPORTED", `${branch.operation.tool} is tier ${handler.tier}, plan says ${branch.tier}`);

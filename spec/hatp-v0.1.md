@@ -607,7 +607,8 @@ The effective deadline is not part of the plan digest. Approvals stay bound to t
 
 - Canonical form: JSON Canonicalization Scheme (RFC 8785).
 - `planDigest = "sha256:" + base64url(SHA-256(JCS(plan)))`.
-- Every signed object is signed over `JCS(object without its "signature" field)`.
+- Every signed object is signed over `JCS(object without its "signature" field)`, and a record without its `disclosures` too (§8.6).
+- A digest or signature over an object holding sealed values covers the seals, not the values (§8.6).
 
 ### 8.2 Signatures and keys
 
@@ -717,6 +718,25 @@ Anyone holding the record and the public keys can verify offline that:
 
 In `holds-first` mode, `hold` branches' prepare and renew receipts carry `holds.basePlanDigest` instead of the plan digest; a verifier accepts them for the branches listed in `holds` and checks that each listed `holdRef` matches a yes-vote receipt under that digest. Events recorded after `end` (a `late-outcome`, §6.5) extend the same hash chain.
 
+### 8.6 Sealed values and erasure
+
+Records are kept for years and are hash-chained and signed, yet they hold personal data that privacy law can require to be deleted. A **sealed value** lets a record drop a value later and still verify. The value is replaced by a seal:
+
+```json
+{ "sealed": "sha256:…" }
+```
+
+where the digest is `"sha256:" + base64url(SHA-256(JCS({ "salt": salt, "value": value })))` and `salt` is 16 random bytes in base64url. The salt keeps anyone who guesses the value from confirming it against the seal. The value travels apart, as a **disclosure** `{ "salt", "value" }` keyed by the seal's digest, and every digest, signature and hash chain is computed over the seal. Deleting the disclosure erases the value; nothing computed over the record changes.
+
+In a transaction:
+
+- A coordinator MAY seal each branch's `operation.arguments` before computing the plan digest. Approvals, receipts, the decision and the record then bind the seals.
+- `prepare` and `quote` carry the disclosures their recipient needs, in `disclosures`: a participant gets its own branch's values only, and a Human Gateway every branch's, since the approver must see what they approve (§10.3). A participant or gateway that is not disclosed a value it needs, or whose disclosure doesn't match its seal, votes `no` with `PLAN_MISMATCH`.
+- The Transaction Record carries the disclosures it has in `disclosures`, outside its signature. A verifier checks each one against its seal. A missing one was erased or withheld, and is not a problem: the record still proves who approved which digest, and the parties that kept the value can still show it matches.
+- The coordinator's log keeps only seals. A record a coordinator rebuilds from its log (§6.1) carries no disclosures.
+
+What a seal does not hide: identities in the clear (`onBehalfOf`, approvers, `initiator`) SHOULD be pseudonymous identifiers that the organisation maps to people, so that deleting the mapping erases the person. Receipts' `detail` and agent-written `purpose` SHOULD NOT carry personal data. The Journal seals more of its records, and records erasures in its chain ([Journal](hatp-journal.md) J§6.5).
+
 ---
 
 ## 9. MCP binding
@@ -799,6 +819,7 @@ JSON-RPC errors use code `-32050` with `data.hatpCode`:
 | Self-approval / separation-of-duty bypass | The gateway enforces org SoD rules; `onBehalfOf` and the initiator's principal are always excluded from approving their own spend. |
 | Approval fatigue (rubber-stamping) | Gateways SHOULD rate-limit asks per human, batch similar asks, and show effect summaries rather than raw text. |
 | Exposure of human contact details or workload | Channels are types only; workload and status MAY be coarse or hidden outside the org. |
+| A record must be deleted for privacy, but deleting breaks its signature and chain | Arguments are sealed before the plan is digested and disclosed apart, each participant seeing only its own; deleting a disclosure erases the value and the record still verifies (§8.6). |
 | Lease exhaustion attacks (holding inventory forever) | Participants cap `leaseSeconds` and total renewal time, and MAY require authenticated coordinators. |
 
 ### 10.3 Prompt injection into asks

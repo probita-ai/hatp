@@ -283,18 +283,20 @@ The Recorder emits a Run Record when a run closes, and serves the current one on
   - `reversal`: a reversal and each entry's outcome (J§8.5). `recordDigest` is the digest of the Reversal Record, which is kept separately;
   - `remedy`: a linked transaction (J§8.7);
   - `resolved`: how an in-doubt entry turned out (J§5.4);
-  - `confirmed`: a reviewer confirmed an inferred link (J§6.1).
+  - `confirmed`: a reviewer confirmed an inferred link (J§6.1);
+  - `erased`: sealed values were erased (J§6.5).
 - **One chain.** Entries and events form a single hash chain in the order the Recorder recorded them: each item's `prevHash` is the SHA-256 of the canonical form of the item recorded just before it, whether that was an entry or an event. The first item's `prevHash` is the digest of the run header (the record without `entries`, `events`, `spend`, `closedAt`, `issuedAt` and `signature`).
 - `spend` holds the running totals the caps in J§7 count, per currency.
-- The Recorder signs the whole record, without `signature`, each time it issues it. `closedAt` is absent while the run is open.
+- The Recorder signs the whole record, without `signature` and `disclosures` (J§6.5), each time it issues it. `closedAt` is absent while the run is open.
 
 Anyone holding the record and the public keys can verify offline that:
 
 1. each entry with a participant receipt was performed by that participant with exactly those arguments (`callDigest`);
 2. no entry was removed or reordered (`seq` is gap-free and `prevHash` chains);
 3. each resolution follows an in-doubt entry, is the only one for it, and carries that participant's receipt for that call;
-4. each confirmation follows its entry, names an inferred link that entry carries, and was made once, by a human; and
-5. every reversal was approved over a plan listing exactly the entries it compensated (J§8.4).
+4. each confirmation follows its entry, names an inferred link that entry carries, and was made once, by a human;
+5. every reversal was approved over a plan listing exactly the entries it compensated (J§8.4); and
+6. each disclosure opens a seal in the chain, every other seal was erased by an `erased` event chained after it, and nothing erased is disclosed again (J§6.5).
 
 ### 6.3 Review before windows close
 
@@ -334,7 +336,7 @@ A Recorder that crashes must lose no entry and break no chain. It keeps a durabl
 | A reversal's decision: the Plan and its digest, the approvals and receipts so far, the signed decision, and the Reversal Record's events | the first compensation |
 | A reversal's signed Reversal Record | its `reversal` event is chained |
 
-The intent keeps the arguments even when entries omit them (J§6.1), because a retry must send exactly the same call. The log falls under the organisation's retention policy, like Run Records (J§12).
+The intent keeps the arguments even when entries omit them (J§6.1), because a retry must send exactly the same call. The log falls under the organisation's retention policy, like Run Records (J§12). A Recorder that seals (J§6.5) logs only seals: of the intent's arguments, Approvals and preview, of the entries and events, and of the identifiers.
 
 **A failed write stops the run.** If the log can't store an entry or event, the Recorder holds it in neither its log nor its chain, so it MUST NOT take further calls, reversals or acknowledgements for that run until it restarts and recovers: carrying on would give the next call the same `seq`. The call that went out is finished by recovery, from its intent.
 
@@ -357,6 +359,23 @@ On restart, the Recorder recovers each run from its log, and refuses any run who
 5. **Reversals that ended.** The Recorder restores each logged Reversal Record, so `hatp/txn/status` (J§10.2) still answers for a reversal that ended before the crash.
 
 The recovered entries keep the run's `seq` and chain, so a recovered Run Record verifies like any other.
+
+### 6.5 Erasure
+
+Run Records are hash-chained and signed, and hold call arguments, effects that name people and records, and Approvals that name approvers. Privacy law can require deleting these. Omitting `arguments` (J§6.1) only helps before the fact, and only for arguments. Instead, a Recorder MAY **seal** personal values, as v0.1 records do ([v0.1](hatp-v0.1.md) §8.6): the chain carries a salted digest, and the value is kept apart, where it can be deleted.
+
+- **What is sealed.** In each entry: `arguments`, `effect`, `approvals` and `preview`; in a `resolved` event: `effect`. Each is replaced as a whole by `{ "sealed": "sha256:…" }`, the digest over `JCS({ salt, value })` with a 16-byte random salt. A signed object inside (an Approval, a preview, a receipt's fields) is never edited: it is sealed whole or not at all. What the Recorder and a verifier reason about stays in the clear: `undo`, `compensationToken`, `dependsOn`, `deviation`, `receipt`, `callDigest`, `outcome`.
+- **One chain, over seals.** Each item is chained in its sealed form, so `prevHash` and the Recorder's signature cover seals only. The Run Record carries the values as `disclosures`, keyed by seal digest, outside the signature. The Recorder keeps them in a vault apart from its log, which holds only seals (J§6.4).
+- **Erasing.** The Recorder chains an `erased` event, then deletes the values from its vault:
+
+  ```json
+  { "type": "erased", "entries": ["e1"], "seals": ["sha256:…", "sha256:…"],
+    "by": "human://acme.com/u-4821", "at": "2027-03-02T10:00:00Z", "prevHash": "sha256:…" }
+  ```
+
+  `seals` lists every seal of those entries and their resolutions. `by` is who asked, as a pseudonymous address. The Recorder also deletes the entries' sealed intents and identifiers (J§6.1), and from then on reads the values as seals: what is erased never comes back, in a record, after a restart, or to the Recorder itself. A Recorder refuses to erase an entry whose undo window is still open, that is in doubt (J§5.4), or that an unfinished reversal holds, since those still need what the entry says. Reverse it first, or wait.
+- **Verifying.** The chain and the signature verify as before (J§6.2). Each disclosure must open a seal in the chain, and a seal without one must be listed in an `erased` event, unless the record was shared with values withheld on purpose. A disclosure of an erased seal is a problem: an erasure is final. Checks that need a sealed value (an entry's `callDigest` against its arguments, a preview and its deviation, J§7.1) are made through its disclosure, and skipped once it is erased. The participant's receipt still binds `callDigest`.
+- **What stays.** `callDigest` is unsalted, so someone who guesses the exact arguments can confirm the guess; a participant that has to rule that out puts a random nonce in the arguments. Run headers and events name people in the clear (`onBehalfOf`, `reviewed.by`, `confirmed.by`), so these SHOULD be pseudonymous identifiers that the organisation maps to people: deleting the mapping erases the person. Reversal Records (J§8.5) are kept apart from the run and repeat effect summaries. They are erased by deleting them, and the run's `reversal` event keeps their digest.
 
 ---
 
@@ -669,6 +688,7 @@ New `hatpCode` values (§10.1):
 | The approver approves one state and the call meets another | A preview is pinned to the record's version and caller, and refused with `PREVIEW_STALE` if either moved; a refused preview is spent. Where the result still differs, the entry records a `deviation` anyone can recompute (J§7.1). |
 | Agent text in the ask misleads the approver | Summaries come from participants' `effect.summary`; agent-written `reason` is labelled as such (§10.3). |
 | Run Records leak personal data | `arguments` MAY be omitted (J§6.1); Recorders SHOULD apply the organisation's retention policy and restrict `hatp/journal/get` (J§10.1). |
+| Privacy law requires deleting what a chained, signed record says | Personal values are sealed: chained as salted digests, kept apart, and erased by an `erased` event, after which the chain still verifies (J§6.5). |
 
 ---
 

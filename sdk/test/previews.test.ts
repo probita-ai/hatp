@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
-import { actionDigest, callDigest, createApprovalGate, createHumanGateway, createRecorder, createSigner, Directory, executeReceipt, HatpError, KeyRing, previewDeviation, signCard, signObject, signPreview, verifyRunRecord } from "../src/index.ts";
+import { actionDigest, callDigest, isSealed, opened, createApprovalGate, createHumanGateway, createRecorder, createSigner, Directory, executeReceipt, HatpError, KeyRing, previewDeviation, signCard, signObject, signPreview, verifyRunRecord } from "../src/index.ts";
 import type { ActionApproval, ActionAsk, Deviation, Effect, HumanChannel, JournalEntry, JournalServer, Preview, PreviewCertainty, RunRecord } from "../src/index.ts";
 
 const dana = "human://acme.com/dana";
@@ -69,7 +69,7 @@ function crm(o: { certainty?: PreviewCertainty; actual?: (stage: string) => stri
   return s;
 }
 
-function world(server: ReturnType<typeof crm>, o: { whileDeciding?: () => void } = {}) {
+function world(server: ReturnType<typeof crm>, o: { whileDeciding?: () => void; seal?: boolean } = {}) {
   const issuer = createSigner("https://directory.acme.com");
   const directory = new Directory([issuer.publicJwk]);
   for (const who of ["dana", "erin"]) directory.add(signCard({ id: `human://acme.com/${who}`, displayName: who, org: "acme.com", roles: ["team-lead"], authority: [{ action: "approve.agent-call" }], channels: ["web"], availability: { status: "available" }, sla: { decideSeconds: 60 }, keys: [], issuer: issuer.id }, issuer));
@@ -91,6 +91,7 @@ function world(server: ReturnType<typeof crm>, o: { whileDeciding?: () => void }
     id: signer.id, signer, servers: (id) => (id === server.id ? server : undefined), keyring,
     autonomy: { policy: { compensate: "allow", none: "ask", unknown: "ask", approver: "human://acme.com/role/team-lead" }, gateway },
     onDeviation: (d) => deviations.push(d),
+    ...(o.seal ? { seal: {} } : {}),
   });
   const verify = (r: RunRecord) => verifyRunRecord(r, { recorderKeys: [signer.publicJwk], keyring });
   return { recorder, asks, gwSigner, deviations, verify };
@@ -209,3 +210,24 @@ test("previewDeviation compares resource and after, skipping serverSet, and noth
   assert.equal(previewDeviation(p({ summary: "a" }, "none"), { summary: "z", after: { anything: 1 } }), undefined);
 });
 
+
+test("sealed, an approval and its preview are chained as seals and erased with the entry (J§6.5)", async () => {
+  const s = crm();
+  const w = world(s, { seal: true });
+  const run = w.recorder.startRun({ agent, onBehalfOf: dana });
+  const { entry } = await setStage(w, s, run);
+  const r = w.recorder.get(run);
+  const e = r.entries[0];
+  for (const f of ["arguments", "effect", "approvals", "preview"] as const) assert.ok(isSealed(e[f]), `${f} is a seal`);
+  assert.ok(!JSON.stringify({ ...r, disclosures: undefined }).includes(erin), "the approver is named only in a disclosure");
+  assert.deepEqual(opened(e.approvals, r.disclosures), entry.approvals, "opened, the approval is the one the approver signed");
+  assert.deepEqual(w.verify(r), { ok: true, problems: [] }, "the preview is checked through its disclosure");
+  fitsSchema(r);
+
+  await w.recorder.erase(run, { entries: ["e1"], by: dana });
+  const after = w.recorder.get(run);
+  assert.deepEqual(w.verify(after), { ok: true, problems: [] }, "nothing left to check the preview against, and that is not a problem");
+  assert.ok(!JSON.stringify(after).includes(erin) && !JSON.stringify(after).includes("D-881"));
+  assert.deepEqual(after.disclosures, {});
+  fitsSchema(after);
+});

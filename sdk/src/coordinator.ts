@@ -7,6 +7,8 @@ import type { KeyRing, Signer } from "./crypto.ts";
 import type { ReversalRecord } from "./journal.ts";
 import { parseHumanAddress } from "./directory.ts";
 import { routingCheck } from "./human-gateway.ts";
+import { disclosureProblem, isSealed, seal, sealsIn, withoutDisclosures } from "./sealing.ts";
+import type { Disclosures } from "./sealing.ts";
 import { setLongTimeout } from "./timers.ts";
 import type { LongTimer } from "./timers.ts";
 import { HatpError } from "./types.ts";
@@ -92,6 +94,12 @@ export interface CoordinatorOptions {
   /** When given, every human-signed approval's passkey assertion must verify against the approver's card. */
   cards?: CardSource;
   log?: TxnLog;
+  /**
+   * Seal each branch's arguments before the plan is digested (spec §8.6): the plan, its approvals, receipts and
+   * events carry only seals, each participant is disclosed its own branch's values and each Human Gateway all of
+   * them, and the record carries them as `disclosures`, outside its signature, so they can be erased.
+   */
+  seal?: boolean;
   leaseSeconds?: number;
   safetyMarginSeconds?: number;
   phase2EstimateSeconds?: number;
@@ -183,6 +191,24 @@ export function createCoordinator(opts: CoordinatorOptions) {
     let plan: Plan = structuredClone(input);
     validatePlan(plan, now());
     const txnId = plan.txnId;
+    // Sealing (spec §8.6): before any digest, so every digest and signature covers only seals.
+    const disclosures: Disclosures = {};
+    if (opts.seal) {
+      for (const b of plan.branches) {
+        if (isSealed(b.operation.arguments)) continue;
+        const s = seal(b.operation.arguments);
+        disclosures[s.seal.sealed] = s.disclosure;
+        b.operation = { ...b.operation, arguments: s.seal as unknown as Record<string, unknown> };
+      }
+    }
+    const sealing = Object.keys(disclosures).length > 0;
+    // A participant is disclosed its own branch's values; a Human Gateway every value, since its approver must see them.
+    const disclosedTo = (branchId: string): { disclosures?: Disclosures } => {
+      if (!sealing) return {};
+      if (branchId.startsWith("approval:")) return { disclosures };
+      const b = plan.branches.find((x) => x.branchId === branchId);
+      return { disclosures: Object.fromEntries(sealsIn(b?.operation.arguments).filter((d) => disclosures[d]).map((d) => [d, disclosures[d]])) };
+    };
     if (!plan.escalation && opts.escalationLeadSeconds) plan.escalation = { leadSeconds: opts.escalationLeadSeconds };
     // If the final step ends up in doubt, a human needs leadSeconds to resolve it before the first hold
     // ends, on top of phase 2's margin. Every deadline derived from a hold's end reserves that time.
@@ -216,7 +242,7 @@ export function createCoordinator(opts: CoordinatorOptions) {
     const holds = plan.branches.filter((b) => b.tier === "hold");
     const draft = structuredClone(plan);
     const draftDigest = planDigest(draft);
-    const phase0 = (branchId: string) => ({ txnId, branchId, planDigest: draftDigest, plan: draft, leaseSeconds });
+    const phase0 = (branchId: string) => ({ txnId, branchId, planDigest: draftDigest, plan: draft, leaseSeconds, ...disclosedTo(branchId) });
     const quotes: Record<string, Quote> = {};
     const choosing = !plan.prepareOrder && holds.length > 0 && (plan.approvals ?? []).length > 0;
     if (plan.prepareOrder === "approval-first" || choosing) {
@@ -391,7 +417,7 @@ export function createCoordinator(opts: CoordinatorOptions) {
       let vote: Vote;
       const p = participant(b.participant);
       try {
-        vote = await p.prepare({ txnId, branchId: b.branchId, planDigest: digest, plan, leaseSeconds });
+        vote = await p.prepare({ txnId, branchId: b.branchId, planDigest: digest, plan, leaseSeconds, ...disclosedTo(b.branchId) });
       } catch (e) {
         return markNo(b.branchId, e instanceof HatpError ? e.code : "ERROR", (e as Error).message);
       }
@@ -778,10 +804,11 @@ export function createCoordinator(opts: CoordinatorOptions) {
     return finish();
 
     function finish(): TransactionRecord {
-      return signObject<TransactionRecord>(
+      const record = signObject<TransactionRecord>(
         { type: "hatp.record", plan, planDigest: digest, state, branches: branchState, approvals, receipts, decision, events, issuer: opts.id },
         opts.signer,
       );
+      return sealing ? { ...record, disclosures } : record;
     }
   }
 
@@ -990,8 +1017,17 @@ function verifyReversal(record: ReversalRecord, keyring: KeyRing, opts: { cards?
 
 function verifyTransaction(record: TransactionRecord, keyring: KeyRing, opts: { cards?: CardSource; reversal?: boolean } = {}): { ok: boolean; problems: string[] } {
   const problems: string[] = [];
-  if (!keyring.verify(record)) problems.push("record signature invalid");
+  if (!keyring.verify(withoutDisclosures(record))) problems.push("record signature invalid");
   if (planDigest(record.plan) !== record.planDigest) problems.push("plan digest mismatch");
+  // Disclosures (spec §8.6): each opens a seal in the plan. One that is missing was erased or withheld; that is not a problem.
+  const seals = new Set(sealsIn(record.plan));
+  for (const [d, disclosure] of Object.entries(record.disclosures ?? {})) {
+    if (!seals.has(d)) problems.push(`disclosure ${d}: no seal in the plan`);
+    else {
+      const problem = disclosureProblem(d, disclosure);
+      if (problem) problems.push(`disclosure ${d}: ${problem}`);
+    }
+  }
   // More than one final step only with the risk accepted in the plan, and a human group to accept it (spec §5.3).
   const finals = finalsProblem(record.plan);
   if (finals) problems.push(`plan: ${finals}`);
