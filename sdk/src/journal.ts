@@ -396,7 +396,7 @@ export interface AutonomyPolicy {
    * through this Recorder at least once (J§7).
    */
   requireExercisedUndo?: boolean;
-  /** `<participant>#<operation>` whose undo is known to work, for example from a conformance run (#64). */
+  /** `<participant>#<operation>` whose undo is known to work: for example `checkJournalServer`'s `exercised` (spec/conformance.md). */
   exercisedUndo?: string[];
   /** Caps on money moved, per currency, never converted. */
   spend?: {

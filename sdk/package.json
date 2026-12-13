@@ -40,6 +40,7 @@
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit -p .",
+    "vectors": "node test/conformance-vectors.ts",
     "demo": "node ../demo/trip.ts",
     "prepack": "cp ../LICENSE LICENSE && npm run build",
     "postpack": "rm -f LICENSE",

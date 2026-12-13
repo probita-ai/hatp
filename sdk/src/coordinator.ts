@@ -1037,6 +1037,9 @@ function verifyTransaction(record: TransactionRecord, keyring: KeyRing, opts: { 
     if (e.prevHash !== prev) problems.push(`event ${e.seq} breaks the hash chain`);
     prev = hashObject(e);
   }
+  // A chain rebuilt around a removed event still links; its seq can't hide the gap (spec §8.5).
+  const gap = record.events.findIndex((e, i) => e.seq !== i);
+  if (gap >= 0) problems.push(`events are not gap-free: seq ${record.events[gap].seq} where ${gap} was expected`);
   // holds-first: holds were placed, and renewed while being placed, under the plan before the holds block went in.
   const held = record.plan.holds;
   const underBase = (r: Receipt) => !!held && r.planDigest === held.basePlanDigest && (r.phase === "prepare" || r.phase === "renew") && r.branchId in held.branches;

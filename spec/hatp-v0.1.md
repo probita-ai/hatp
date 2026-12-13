@@ -857,7 +857,11 @@ Asks are what humans approve, so they are a prime target. A Human Gateway MUST r
   - Done: reversal in the reference SDK ([#57](https://github.com/probita-ai/hatp/issues/57)): the reversal set with dependent entries, `check`, a Reversal Plan approved through the Human Gateway (or the principal's own request where J§8.4 allows), compensation latest first with failed entries keeping their dependencies live, and a Reversal Record that `verifyRecord` checks.
   - Done: effect previews for journaled calls ([#62](https://github.com/probita-ai/hatp/issues/62), J§7.1). Previews in transaction Plans remain planned.
   - Done: multi-`final` transactions with explicit risk acceptance ([#63](https://github.com/probita-ai/hatp/issues/63)): `allowMultipleFinal`, opt-in per Plan and recorded in the Transaction Record, like Narayana's `allowMultipleLastResources` (§5.3).
-  - Also planned: a conformance test suite.
+  - Done: inferred dependencies ([#61](https://github.com/probita-ai/hatp/issues/61)): links from identifiers an earlier call returned, marked `inferred`, replacing the default only by the Recorder's recorded choice, and confirmed by a reviewer (J§6.1).
+  - Done: caps and reversals ([#124](https://github.com/probita-ai/hatp/issues/124)): `perRun` never goes down; `perPeriod` may credit what a reversal's receipt says came back, by policy (J§7).
+  - Done: key rotation ([#115](https://github.com/probita-ai/hatp/issues/115)): retired keys verify what they signed before retiring, revoked keys nothing (§8.2).
+  - Done: erasure ([#112](https://github.com/probita-ai/hatp/issues/112)): sealed values, chained and signed as salted digests and disclosed apart, so a value can be erased while the record still verifies (§8.6, J§6.5).
+  - Done: the conformance suite ([#64](https://github.com/probita-ai/hatp/issues/64), [conformance.md](conformance.md)): vectors for canonical JSON, digests, signatures, Transaction Records and Run Records, and behaviour checks for participants and journal servers. A journal server that passes them has its undo listed as exercised.
 
 ---
 
@@ -904,4 +908,4 @@ A conformance figure can't tell an enforced rule from an absent one when inputs 
 | V10 | A negative tolerance shrinking the total | §5.1 | $25,000 with `amountPercent` of -99 | As V9, `PLAN_INVALID` |
 | V11 | A negative quote written into the plan after validation | §5.1 | In `approval-first`, a participant quotes -$24,000 | Gateway receipt `PLAN_INVALID`; nobody is asked |
 
-A new rule SHOULD arrive with a planted violation here, and an implementation claiming conformance SHOULD run them all. The conformance suite planned for v0.3 (§11) starts from this list.
+A new rule SHOULD arrive with a planted violation here, and an implementation claiming conformance SHOULD run them all. The conformance suite ([conformance.md](conformance.md)) adds record vectors and behaviour checks any implementation can run.

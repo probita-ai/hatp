@@ -129,6 +129,11 @@ export class KeyRing {
     return this.keys.get(kid);
   }
 
+  /** Every key, lifecycle included. */
+  list(): Jwk[] {
+    return [...this.keys.values()];
+  }
+
   verify(obj: { signature?: Signature }, o: KeyUseOptions = {}): boolean {
     const jwk = obj.signature && this.keys.get(obj.signature.kid);
     return !!jwk && verifyObject(obj, jwk, o);
