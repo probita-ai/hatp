@@ -308,3 +308,47 @@ test("a late decision on a vote is pushed to the coordinator session that asked 
   assert.equal(late[0].subject.kind === "vote" && late[0].subject.txnId, plan.txnId);
   assert.equal(record.state, "ABORTED", "nothing changes: asking again is a new transaction");
 });
+
+test("previews travel over MCP, bound to the caller the server's transport authenticated", async () => {
+  const signer = createSigner("mcp://crm.acme.com/hatp");
+  const crm = createResourceParticipant({
+    id: signer.id, signer,
+    operations: { update_deal: {
+      tier: "compensate",
+      async preview() { return { certainty: "exact", effect: { summary: "Stage → Won", after: { stage: "Won" } } }; },
+      async prepare() { return { ok: true }; },
+      async commit() { return { compensationToken: "t", effect: { summary: "Stage → Won", after: { stage: "Won" } } }; },
+      async compensate() {},
+    } },
+  });
+  const w = world();
+  const keyring = new KeyRing();
+  let who = "agent://acme.com/coordinator";
+  const server = new Server({ name: "crm", version: "0.0.0" });
+  serveHatp(server, crm, { version: "0.1", roles: ["participant"], operations: { update_deal: { tier: "compensate" } }, keys: [signer.publicJwk] }, { caller: () => who });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  const client = new Client({ name: "coordinator", version: "0.0.0" });
+  await client.connect(a);
+  const remotes = [mcpParticipant(signer.id, client, { keyring }), (await overMcp(w.gateway.id, w.gateway, w.caps.gateway, { keyring })).remote, (await overMcp(w.payments.id, w.payments, w.caps.payments, { keyring })).remote];
+  const coordinatorSigner = createSigner("agent://acme.com/coordinator");
+  keyring.add(coordinatorSigner.publicJwk);
+  const coordinator = createCoordinator({ id: coordinatorSigner.id, signer: coordinatorSigner, participants: (id) => remotes.find((p) => p.id === id), gateways: { "acme.com": w.gateway.id }, keyring });
+  const plan = (): Plan => {
+    const p = w.plan();
+    return { ...p, branches: [{ branchId: "deal", participant: signer.id, tier: "compensate", operation: { tool: "update_deal", arguments: { deal: "D-881" } }, amount: { value: 412, currency: "USD" } }, { ...p.branches[1] }] };
+  };
+  const record = await coordinator.run(plan());
+  assert.equal(record.state, "COMMITTED");
+  const preview = record.plan.branches[0].preview as { caller?: string };
+  assert.equal(preview.caller, "agent://acme.com/coordinator");
+  assert.equal(record.plan.branches[1].preview, undefined, "payments offers none, and the transaction goes ahead");
+  assert.deepEqual(verifyRecord(record, keyring), { ok: true, problems: [] });
+
+  const p = remotes[0];
+  const next = plan();
+  next.branches[0].preview = await p.preview!({ txnId: next.txnId, branchId: "deal", planDigest: planDigest(next), plan: next, leaseSeconds: 60 });
+  who = "agent://other.example/bot";
+  const vote = await p.prepare({ txnId: next.txnId, branchId: "deal", planDigest: planDigest(next), plan: next, leaseSeconds: 60 });
+  assert.equal(vote.reason?.code, "PREVIEW_STALE");
+});

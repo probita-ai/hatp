@@ -1,4 +1,7 @@
 // A small in-process world: three tool servers, one payments server, a human directory, and a scripted human channel.
+import { readFileSync } from "node:fs";
+import Ajv2020 from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import {
@@ -17,6 +20,16 @@ import {
 } from "../src/index.ts";
 import { answerChallenge } from "../src/index.ts";
 import type { ActionAsk, Ask, GatewayLog, AnswerValue, HumanAnswer, QuestionAsk, CoordinatorOptions, HumanCard, HumanChannel, HumanDecision, Money, Participant, Plan, WebAuthnAssertion, WebAuthnKey } from "../src/index.ts";
+
+const ajv = new Ajv2020.default({ allErrors: true, strict: false });
+addFormats.default(ajv);
+const schema = JSON.parse(readFileSync(new URL("../../spec/schemas/hatp.schema.json", import.meta.url), "utf8"));
+ajv.addSchema(schema);
+/** Why `value` doesn't fit a type of spec/schemas/hatp.schema.json, or undefined. */
+export function schemaProblem(def: string, value: unknown): string | undefined {
+  const validate = ajv.getSchema(`${schema.$id}#/$defs/${def}`)!;
+  return validate(JSON.parse(JSON.stringify(value))) ? undefined : ajv.errorsText(validate.errors);
+}
 
 /** How a scripted human signs: with their passkey, or one of the ways an assertion can be wrong. */
 export type PasskeyMode = "sign" | "wrong-challenge" | "no-uv" | "wrong-origin" | "wrong-key";

@@ -4,10 +4,10 @@ import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { HatpError } from "hatp-protocol";
-import type { Jwk, KeyRing, LateDecision, LockService, Participant, PrepareRequest, ResolveRequest, ResolveResult, Tier, UndoDeclaration } from "hatp-protocol";
+import type { Jwk, KeyRing, LateDecision, LockService, Participant, PrepareRequest, RequestContext, ResolveRequest, ResolveResult, Tier, UndoDeclaration } from "hatp-protocol";
 import { z } from "zod";
 import { advertiseExtension, extensionOf, listenLate, pushLate, request, toMcpError } from "./wire.ts";
-import type { LateSource } from "./wire.ts";
+import type { Extra, LateSource } from "./wire.ts";
 
 export { HATP_ERROR, LATE_NOTIFICATION } from "./wire.ts";
 export * from "./gateway.ts";
@@ -37,6 +37,7 @@ export function hatpCapabilityOf(client: Client): HatpCapability | undefined {
 
 const METHODS = {
   prepare: "hatp/txn/prepare",
+  preview: "hatp/txn/preview",
   quote: "hatp/txn/quote",
   commit: "hatp/txn/commit",
   abort: "hatp/txn/abort",
@@ -63,6 +64,11 @@ export interface ServeHatpOptions {
   directory?: Resolver;
   /** Answers hatp/lock/* when `capability.roles` includes "locks" (spec §7.6). `createLockManager()` from hatp-protocol fits. */
   locks?: LockService;
+  /**
+   * Who is calling, from what the transport authenticated. A preview is bound to it (spec §5.6). Default:
+   * `extra.authInfo.clientId`.
+   */
+  caller?(extra: Extra): string | undefined;
 }
 
 /**
@@ -76,17 +82,18 @@ export interface ServeHatpOptions {
  */
 export function serveHatp(server: Server | McpServer, participant: Participant | undefined, capability: HatpCapability, options: ServeHatpOptions = {}): void {
   const s = "server" in server ? server.server : server;
-  const handle = (method: string, fn: (req: Record<string, unknown>) => Promise<object>) =>
-    s.setRequestHandler(z.object({ method: z.literal(method), params: z.record(z.string(), z.unknown()) }), async ({ params }) => {
+  const handle = (method: string, fn: (req: Record<string, unknown>, extra: Extra) => Promise<object>) =>
+    s.setRequestHandler(z.object({ method: z.literal(method), params: z.record(z.string(), z.unknown()) }), async ({ params }, extra) => {
       const { _meta, ...req } = params;
       try {
-        return { ...(await fn(req)) };
+        return { ...(await fn(req, extra as Extra)) };
       } catch (e) {
         if (e instanceof HatpError) throw toMcpError(e);
         throw e;
       }
     });
 
+  const callerOf = options.caller ?? ((extra: Extra) => extra.authInfo?.clientId);
   // A Human Gateway pushes a late decision on a vote to the coordinator session that asked for it (hatp-asks.md §8.1).
   const prepared = new Set<string>();
   if (capability.roles.includes("human-gateway")) pushLate(s, participant as LateSource | undefined, (sub) => sub.kind === "vote" && prepared.has(sub.txnId));
@@ -94,11 +101,11 @@ export function serveHatp(server: Server | McpServer, participant: Participant |
   // Also at the old location for now, so clients built with hatp-mcp 0.2.0 still find this server (spec §9).
   s.registerCapabilities({ experimental: { hatp: { ...capability } } });
   for (const [name, method] of Object.entries(METHODS) as [Method, string][]) {
-    const fn = participant?.[name] as ((req: unknown) => Promise<object>) | undefined;
+    const fn = participant?.[name] as ((req: unknown, ctx: RequestContext) => Promise<object>) | undefined;
     if (!fn) continue; // the client gets MethodNotFound, which it reports as NOT_SUPPORTED
-    handle(method, (req) => {
+    handle(method, (req, extra) => {
       if (name === "prepare" && typeof req.txnId === "string") prepared.add(req.txnId);
-      return fn.call(participant, req);
+      return fn.call(participant, req, { caller: callerOf(extra) });
     });
   }
   if (options.locks && capability.roles.includes("locks")) {
@@ -163,6 +170,7 @@ export function mcpParticipant(id: string, client: Client, opts: McpParticipantO
     status: (req) => call("status", req),
   };
   if (cap.roles.includes("participant")) {
+    p.preview = (req) => call("preview", req);
     p.quote = (req) => call("quote", req);
     p.renew = (req) => call("renew", req);
     p.compensate = (req) => call("compensate", req);

@@ -360,6 +360,30 @@ The coordinator MUST write the chosen order into the Plan, so the plan digest hu
 
 HATP v0.1 provides **read-committed** visibility. Held resources SHOULD appear to other transactions as unavailable ("held"), not as committed. Concurrent writers to the same resource SHOULD coordinate with locks (§7.6).
 
+### 5.6 Previews: what each step will change
+
+An approver sees each branch's tool and arguments. What the step will change is often clearer: "New event 'Boston trip' on Nov 3" rather than `{ "title": …, "start": … }`. A `compensate` or `final` participant MAY offer a **preview**, a signed dry run of exactly its branch that changes nothing, in the Journal's `effect` format ([Journal](hatp-journal.md) J§5.2, J§7.1), so asks, receipts and reversals read alike. A `hold` has a quote instead (§7.2).
+
+```json
+{ "branchId": "deal", "participant": "mcp://crm.acme.com/hatp", "tier": "compensate",
+  "operation": { "tool": "update_deal", "arguments": { "deal": "D-881", "stage": "Won" } },
+  "preview": {
+    "type": "hatp.preview", "previewId": "pvw_01JD…", "txnId": "txn_01JD…", "branchId": "deal",
+    "operationDigest": "sha256:…", "certainty": "exact",
+    "effect": { "summary": "Deal D-881 stage: Proposal → Won", "resource": "crm://acme/deal/D-881", "after": { "stage": "Won" } },
+    "preconditions": [{ "resource": "crm://acme/deal/D-881", "version": "v12" }],
+    "issuedAt": "…", "expiresAt": "…", "issuer": "mcp://crm.acme.com/hatp", "signature": { … } } }
+```
+
+- **Gathered before the digest.** When a Plan has approval groups, the coordinator SHOULD ask each `compensate` and `final` participant for a preview (`hatp/txn/preview`, §7.11) before it computes the plan digest, and writes it into the branch as `preview`. The digest, and so every approval, covers it, `certainty` included. A Plan submitted with a `preview` is rejected with `PLAN_INVALID`: the coordinator gathers them. A participant that offers none, or fails to answer, doesn't stop the transaction.
+- **A prediction, not a guarantee.** `certainty` is `exact`, `predicted` or `none`, as in J§7.1. A `final` step MAY show only a `predicted` preview; since a difference can't be undone, the ask SHOULD say so beside the label.
+- **Bound.** `operationDigest` is SHA-256 over `JCS({ txnId, branchId, participant, tier, operation })`, with the operation as the Plan carries it. `caller` names who asked, when the transport authenticated them (§4.6). `expiresAt` is the Plan's deadline.
+- **Checked by the gateway.** A Human Gateway MUST vote `no` with `PLAN_INVALID` on a Plan with a preview that isn't its branch's participant's, for exactly this branch. A gateway that has the participant's key MUST check the signature too; one that doesn't MUST show the preview as unverified. The ask shows previews as participant-provided.
+- **Pinned.** `preconditions` name the versions the dry run read. At prepare the participant checks that it signed the preview, for this caller, unexpired, and that every precondition still holds. If not it votes `no` with `PREVIEW_STALE`. It returns the preview's preconditions with its own, so commit checks them again (§7.3) and a change made while the human was deciding is refused with `PRECONDITION_CHANGED`. A refused preview is spent: trying again needs a new transaction, a new preview and a new approval.
+- **Compared after.** The commit receipt SHOULD carry `detail.effect`, what the commit changed, including the values the server filled in. The coordinator compares it with the preview by J§7.1's rules (`resource` and each field of `after`, skipping `serverSet`). Where they differ it records a `deviation` event with `branchId`, `certainty`, `fields`, `approvedPreviewDigest`, `observedEffectDigest` and `undoable`. A verifier recomputes it from the Plan and the receipt, and rejects a record that leaves one out or invents one.
+- **Never fixed automatically.** The coordinator finishes the transaction and SHOULD tell the approvers and the principal. Undoing a `compensate` step is a new action with fresh consent.
+- **Sealed with the arguments.** When a branch's arguments are sealed (§8.6), its preview and the receipt's `effect` are too.
+
 ---
 
 ## 6. Transactions: state machines and flow
@@ -513,7 +537,7 @@ A `compensate` or `final` participant SHOULD return `preconditions`: what its dr
 
 - `resource` names each target the operation will change or depends on; `version` is the version the dry run observed (an ETag, a row version, a balance timestamp; the Journal's `effect.version`); `scope` is the credential scope the participant will act under.
 - The participant MUST include `preconditions` in its signed prepare receipt, so the record shows what was checked.
-- The preconditions are bound to the plan digest through that receipt. They are not inside the digest humans sign, because in `parallel` mode they are not known until the dry runs return. Showing them to the approver needs the dry run before the ask; that is the effect preview planned for v0.3, computed from the same observed versions.
+- The preconditions are bound to the plan digest through that receipt. They are not inside the digest humans sign, because in `parallel` mode they are not known until the dry runs return. A preview (§5.6) puts what the dry run read in front of the approver, and inside the digest.
 
 A `hold` participant whose renewals are capped SHOULD return `holdHorizon` and SHOULD include it in the prepare receipt. In `holds-first` mode (§5.4) a participant without a cap MUST return its first lease as `holdHorizon`. `leaseExpiresAt` MUST NOT be later than `holdHorizon`. If `holdHorizon` is absent, the hold has no known end: the coordinator relies on renewal (§7.5) and on the lease check before phase 2 (§5.3).
 
@@ -598,6 +622,10 @@ Same parameters as prepare, with `branchId` naming the approval group (`approval
 Shortens an approval group's effective deadline. The gateway MUST refuse (`INVALID_STATE`) a `decideBy` later than the group's `decideBy` in the Plan: the signed plan bounds how long humans may be asked, and a coordinator can only shorten that. Repeated calls keep the earliest value. The gateway MUST apply a tighten that arrives before the matching prepare. When the effective deadline passes, the gateway withdraws open asks and votes `no` with `DEADLINE_EXCEEDED`. Asks delivered after tightening SHOULD show the effective deadline.
 
 The effective deadline is not part of the plan digest. Approvals stay bound to the plan the humans saw; tightening only ends the wait sooner.
+
+### 7.11 `hatp/txn/preview` (compensate and final tiers, phase 0)
+
+Same parameters as prepare, sent before the plan digest humans sign exists; `planDigest` is that of the draft Plan sent with it. Returns a signed `hatp.preview` (§5.6). Changes nothing and reserves nothing. OPTIONAL: a participant that offers none answers `NOT_SUPPORTED`.
 
 ---
 
@@ -735,7 +763,7 @@ In a transaction:
 - The Transaction Record carries the disclosures it has in `disclosures`, outside its signature. A verifier checks each one against its seal. A missing one was erased or withheld, and is not a problem: the record still proves who approved which digest, and the parties that kept the value can still show it matches.
 - The coordinator's log keeps only seals. A record a coordinator rebuilds from its log (§6.1) carries no disclosures.
 
-What a seal does not hide: identities in the clear (`onBehalfOf`, approvers, `initiator`) SHOULD be pseudonymous identifiers that the organisation maps to people, so that deleting the mapping erases the person. Receipts' `detail` and agent-written `purpose` SHOULD NOT carry personal data. The Journal seals more of its records, and records erasures in its chain ([Journal](hatp-journal.md) J§6.5).
+What a seal does not hide: identities in the clear (`onBehalfOf`, approvers, `initiator`) SHOULD be pseudonymous identifiers that the organisation maps to people, so that deleting the mapping erases the person. Receipts' `detail` and agent-written `purpose` SHOULD NOT carry personal data, except a commit receipt's `effect`, which the participant seals when the branch's arguments were sealed, returning its value in the result's `disclosures`. The Journal seals more of its records, and records erasures in its chain ([Journal](hatp-journal.md) J§6.5).
 
 ---
 
@@ -803,7 +831,7 @@ JSON-RPC errors use code `-32050` with `data.hatpCode`:
 | `UNDO_POLICY_BLOCKED` | The Recorder's autonomy policy blocks this call |
 | `OUTCOME_UNKNOWN` | A journal participant can't tell whether a call or compensation took effect, since it was running when the participant stopped. The only code that doesn't mean "not performed" |
 | `RUN_UNKNOWN` | No such run, or the caller may not see it |
-| `PREVIEW_STALE` | A call approved over a preview no longer matches it: the record moved, or the preview was used, expired or isn't the caller's. Nothing was done ([Journal](hatp-journal.md) J§7.1) |
+| `PREVIEW_STALE` | A call or branch approved over a preview no longer matches it: the record moved, or the preview was used, expired or isn't the caller's. Nothing was done (§5.6, [Journal](hatp-journal.md) J§7.1) |
 
 ### 10.2 Threats and mitigations
 
@@ -855,7 +883,7 @@ Asks are what humans approve, so they are a prime target. A Human Gateway MUST r
   - Done: Recorder crash recovery ([#114](https://github.com/probita-ai/hatp/issues/114)): a durable log with an intent before each call, and `recover()`, which checks the chain, finishes the call in flight and completes an approved reversal (J§6.4).
   - Done: reversibility-gated autonomy in the reference SDK ([#58](https://github.com/probita-ai/hatp/issues/58)): `allow`, `ask` (through `hatp/ask/approve`, the principal excluded) or `block` per operation, `overrides`, `minWindowSeconds`, operations that return no version treated as `unknown`, and spending caps per run and per principal over a rolling period. Refused calls are journaled as `not-run`.
   - Done: reversal in the reference SDK ([#57](https://github.com/probita-ai/hatp/issues/57)): the reversal set with dependent entries, `check`, a Reversal Plan approved through the Human Gateway (or the principal's own request where J§8.4 allows), compensation latest first with failed entries keeping their dependencies live, and a Reversal Record that `verifyRecord` checks.
-  - Done: effect previews for journaled calls ([#62](https://github.com/probita-ai/hatp/issues/62), J§7.1). Previews in transaction Plans remain planned.
+  - Done: effect previews for journaled calls ([#62](https://github.com/probita-ai/hatp/issues/62), J§7.1). Previews in transaction Plans: done in 0.4.0 (§5.6).
   - Done: multi-`final` transactions with explicit risk acceptance ([#63](https://github.com/probita-ai/hatp/issues/63)): `allowMultipleFinal`, opt-in per Plan and recorded in the Transaction Record, like Narayana's `allowMultipleLastResources` (§5.3).
   - Done: inferred dependencies ([#61](https://github.com/probita-ai/hatp/issues/61)): links from identifiers an earlier call returned, marked `inferred`, replacing the default only by the Recorder's recorded choice, and confirmed by a reviewer (J§6.1).
   - Done: caps and reversals ([#124](https://github.com/probita-ai/hatp/issues/124)): `perRun` never goes down; `perPeriod` may credit what a reversal's receipt says came back, by policy (J§7).

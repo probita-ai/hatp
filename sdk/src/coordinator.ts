@@ -6,6 +6,7 @@ import { hashObject, planDigest, signObject } from "./crypto.ts";
 import type { KeyRing, Signer } from "./crypto.ts";
 import type { ReversalRecord } from "./journal.ts";
 import { parseHumanAddress } from "./directory.ts";
+import { branchDeviation, branchPreview, planPreviewProblem } from "./previews.ts";
 import { routingCheck } from "./human-gateway.ts";
 import { disclosureProblem, isSealed, seal, sealsIn, withoutDisclosures } from "./sealing.ts";
 import type { Disclosures } from "./sealing.ts";
@@ -13,7 +14,7 @@ import { setLongTimeout } from "./timers.ts";
 import type { LongTimer } from "./timers.ts";
 import { HatpError } from "./types.ts";
 import { verifyHumanSignature } from "./webauthn.ts";
-import type { Approval, ApprovalGroup, HumanCard, Precondition, BranchState, Decision, HeldBranch, Participant, Plan, Quote, Receipt, RecoveryOption, Routing, TransactionRecord, TxnEvent, TxnState, Vote } from "./types.ts";
+import type { Approval, ApprovalGroup, CommitResult, HumanCard, Precondition, BranchState, Decision, HeldBranch, Participant, Plan, Quote, Receipt, RecoveryOption, Routing, TransactionRecord, TxnEvent, TxnState, Vote } from "./types.ts";
 
 /** Where to find approvers' Human Cards, to check passkey signatures. A `Directory` fits. */
 export interface CardSource {
@@ -118,8 +119,41 @@ export interface CoordinatorOptions {
   lateGiveUpSeconds?: number;
   /** An updated record, once a late outcome arrives or polling gives up, with the ways out a human may choose (spec §6.5). */
   onLateOutcome?: (record: TransactionRecord, recovery: RecoveryOption[]) => void;
+  /**
+   * Ask compensate and final participants for a preview of their step before the plan is digested, when the plan has
+   * humans to show it to (spec §5.6). A participant that offers none is left as it is. Default true.
+   */
+  previews?: boolean;
+  /**
+   * A committed step's effect differs from the preview its approvers saw (spec §5.6). It is recorded and never fixed
+   * automatically: tell the approvers and the principal. Undoing an `undoable` one is a new action with fresh consent.
+   */
+  onDeviation?: (d: PlanDeviation) => void;
   now?: () => number;
   onEvent?: (e: TxnEvent) => void;
+}
+
+/** The data of a `deviation` event, with its transaction. */
+export interface PlanDeviation {
+  txnId: string;
+  branchId: string;
+  certainty: string;
+  /** JSON Pointers into the effect. */
+  fields: string[];
+  approvedPreviewDigest: string;
+  observedEffectDigest: string;
+  undoable: boolean;
+}
+
+/** The `deviation` event a commit receipt calls for, or undefined. Digests cover the values as the record carries them. */
+function deviationData(plan: Plan, receipt: Receipt, disclosures?: Disclosures): Omit<PlanDeviation, "txnId"> | undefined {
+  const branch = plan.branches.find((b) => b.branchId === receipt.branchId);
+  const d = branch && branchDeviation(branch, receipt, disclosures);
+  if (!branch || !d || d === "unknown") return undefined;
+  return {
+    branchId: branch.branchId, certainty: branchPreview(branch, disclosures)!.certainty, fields: d.fields,
+    approvedPreviewDigest: hashObject(branch.preview), observedEffectDigest: hashObject(receipt.detail?.effect ?? null), undoable: branch.tier === "compensate",
+  };
 }
 
 export function validatePlan(plan: Plan, now = Date.now()): void {
@@ -156,6 +190,8 @@ export function validatePlan(plan: Plan, now = Date.now()): void {
   if (plan.escalation && !(plan.escalation.leadSeconds >= 0)) fail("escalation.leadSeconds must be >= 0");
   // Both are filled in from the holds the coordinator places; an initiator can't vouch for them.
   if (plan.holds || plan.escalation?.escalateBy) fail("holds and escalation.escalateBy are written by the coordinator in holds-first mode");
+  const previewed = plan.branches.find((b) => b.preview !== undefined);
+  if (previewed) fail(`branch ${previewed.branchId}: previews are gathered by the coordinator`);
   for (const g of plan.approvals ?? []) {
     if (g.quorum.required < 1) fail(`group ${g.groupId}: quorum must be >= 1`);
     if (Date.parse(g.decideBy) > Date.parse(plan.deadline)) fail(`group ${g.groupId}: decideBy after plan deadline`);
@@ -207,7 +243,7 @@ export function createCoordinator(opts: CoordinatorOptions) {
       if (!sealing) return {};
       if (branchId.startsWith("approval:")) return { disclosures };
       const b = plan.branches.find((x) => x.branchId === branchId);
-      return { disclosures: Object.fromEntries(sealsIn(b?.operation.arguments).filter((d) => disclosures[d]).map((d) => [d, disclosures[d]])) };
+      return { disclosures: Object.fromEntries(sealsIn([b?.operation.arguments, b?.preview]).filter((d) => disclosures[d]).map((d) => [d, disclosures[d]])) };
     };
     if (!plan.escalation && opts.escalationLeadSeconds) plan.escalation = { leadSeconds: opts.escalationLeadSeconds };
     // If the final step ends up in doubt, a human needs leadSeconds to resolve it before the first hold
@@ -282,6 +318,27 @@ export function createCoordinator(opts: CoordinatorOptions) {
         if (q.amount) plan.branches.find((b) => b.branchId === branchId)!.amount = q.amount;
         emit("quoted", { branchId, amount: q.amount });
       }
+    }
+
+    // ---- previews (spec §5.6): what each step without a hold will change, before the digest humans sign ----
+    if (opts.previews !== false && plan.approvals?.length) {
+      await Promise.all(plan.branches.filter((b) => b.tier !== "hold").map(async (b) => {
+        const p = participant(b.participant);
+        if (!p.preview) return;
+        try {
+          const preview = await p.preview(phase0(b.branchId));
+          const problem = planPreviewProblem(preview, draft, draft.branches.find((x) => x.branchId === b.branchId)!, { keys: opts.keyring, now: now() });
+          if (problem) return void emit("preview-refused", { branchId: b.branchId, message: problem }); // never shown to anyone
+          if (isSealed(b.operation.arguments)) {
+            const s = seal(preview);
+            disclosures[s.seal.sealed] = s.disclosure;
+            b.preview = s.seal;
+          } else b.preview = preview;
+        } catch (e) {
+          // A preview is an aid, not a vote: without one the approver still sees the tool and its arguments.
+          if (!(e instanceof HatpError && e.code === "NOT_SUPPORTED")) emit("preview-failed", { branchId: b.branchId, message: (e as Error).message });
+        }
+      }));
     }
 
     let digest = planDigest(plan); // holds-first replaces it once the holds are in the plan
@@ -611,9 +668,15 @@ export function createCoordinator(opts: CoordinatorOptions) {
     const commitOne = async (branchId: string, participantId: string) => {
       const r = await participant(participantId).commit({ txnId, branchId, planDigest: digest, decisionRecord: commitDecision, preconditions: preconditions[branchId] });
       keep(r.receipt);
+      if (sealing) for (const d of sealsIn(r.receipt?.detail?.effect)) if (r.disclosures?.[d]) disclosures[d] = r.disclosures[d];
       branchState[branchId] = "COMMITTED";
       if (r.compensationToken) opts.log?.keep?.(txnId, { compensation: { branchId, token: r.compensationToken } });
       emit("committed", { branchId });
+      const deviation = r.receipt && deviationData(plan, r.receipt, disclosures);
+      if (deviation) {
+        emit("deviation", { ...deviation });
+        try { opts.onDeviation?.({ txnId, ...deviation }); } catch { /* telling people can't be allowed to stop phase 2 */ }
+      }
       return r;
     };
 
@@ -906,6 +969,12 @@ export function createCoordinator(opts: CoordinatorOptions) {
             if (r && "compensationToken" in r && r.compensationToken) tokens[b.branchId] = r.compensationToken as string;
             if (b.tier === "final") finalsDone.push(b.branchId);
             emit("committed", { branchId: b.branchId });
+            // The log keeps only seals, so a sealed step can't be compared here (spec §8.6).
+            const deviation = r?.receipt && deviationData(plan, r.receipt, (r as CommitResult).disclosures);
+            if (deviation) {
+              emit("deviation", { ...deviation });
+              try { opts.onDeviation?.({ txnId, ...deviation }); } catch { /* as in a live run */ }
+            }
           } catch (e) {
             failure = { branchId: b.branchId, message: (e as Error).message, known: e instanceof HatpError };
             break;
@@ -1020,9 +1089,9 @@ function verifyTransaction(record: TransactionRecord, keyring: KeyRing, opts: { 
   if (!keyring.verify(withoutDisclosures(record))) problems.push("record signature invalid");
   if (planDigest(record.plan) !== record.planDigest) problems.push("plan digest mismatch");
   // Disclosures (spec §8.6): each opens a seal in the plan. One that is missing was erased or withheld; that is not a problem.
-  const seals = new Set(sealsIn(record.plan));
+  const seals = new Set(sealsIn([record.plan, record.receipts]));
   for (const [d, disclosure] of Object.entries(record.disclosures ?? {})) {
-    if (!seals.has(d)) problems.push(`disclosure ${d}: no seal in the plan`);
+    if (!seals.has(d)) problems.push(`disclosure ${d}: no seal in the record`);
     else {
       const problem = disclosureProblem(d, disclosure);
       if (problem) problems.push(`disclosure ${d}: ${problem}`);
@@ -1051,6 +1120,23 @@ function verifyTransaction(record: TransactionRecord, keyring: KeyRing, opts: { 
     // The plan humans signed must describe the hold its participant signed for.
     const votes = record.receipts.filter((r) => r.branchId === branchId && r.phase === "prepare" && r.outcome === "yes" && r.planDigest === held!.basePlanDigest);
     if (!votes.some((r) => r.detail?.holdRef === h.holdRef)) problems.push(`hold ${branchId}: no prepare receipt for ${h.holdRef}`);
+  }
+  // Previews (spec §5.6): each the participant's own, for its branch, and a deviation recorded exactly where there is one.
+  for (const b of record.plan.branches) {
+    const events = record.events.filter((e) => e.type === "deviation" && e.data.branchId === b.branchId);
+    if (b.preview === undefined) {
+      if (events.length) problems.push(`branch ${b.branchId}: a deviation without a preview`);
+      continue;
+    }
+    const preview = branchPreview(b, record.disclosures);
+    const problem = preview && planPreviewProblem(preview, record.plan, b, { keys: keyring });
+    if (problem) problems.push(`branch ${b.branchId}: preview ${problem}`);
+    const commit = record.receipts.find((r) => r.branchId === b.branchId && r.phase === "commit" && r.outcome === "committed");
+    if (commit && branchDeviation(b, commit, record.disclosures) === "unknown") continue; // erased or withheld: nothing to compare
+    const expected = commit && deviationData(record.plan, commit, record.disclosures);
+    if (expected ? !events.some((e) => hashObject(e.data) === hashObject(expected)) && !(isSealed(b.preview) && record.events.some((e) => e.type === "recovered")) : events.length) {
+      problems.push(`branch ${b.branchId}: the recorded deviation does not match the preview and the commit receipt`);
+    }
   }
   // Routing is signed by the gateway, and what it says was checked must follow from the plan (spec §8.5).
   const routings = (groupId: string, issuer?: string) => record.receipts

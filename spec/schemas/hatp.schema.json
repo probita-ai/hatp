@@ -160,7 +160,11 @@
             "arguments": { "type": "object" }
           }
         },
-        "amount": { "$ref": "#/$defs/Money" }
+        "amount": { "$ref": "#/$defs/Money" },
+        "preview": {
+          "description": "The participant's signed dry run of this branch, written by the coordinator before the plan is digested (§5.6). Compensate and final branches only.",
+          "oneOf": [{ "$ref": "#/$defs/PlanPreview" }, { "$ref": "#/$defs/Sealed" }]
+        }
       }
     },
     "ApprovalGroup": {
@@ -257,14 +261,21 @@
         "detail": {
           "type": "object",
           "properties": {
-            "routing": { "$ref": "#/$defs/Routing" },
-            "effect": { "$ref": "#/$defs/ReversalEffect" }
+            "routing": { "$ref": "#/$defs/Routing" }
           }
         },
         "issuedAt": { "$ref": "#/$defs/Timestamp" },
         "issuer": { "type": "string" },
         "signature": { "$ref": "#/$defs/Signature" }
-      }
+      },
+      "if": { "properties": { "phase": { "const": "commit" } } },
+      "then": {
+        "properties": { "detail": { "properties": { "effect": {
+          "description": "What the commit changed, to compare with the branch's preview (§5.6).",
+          "anyOf": [{ "$ref": "#/$defs/Effect" }, { "$ref": "#/$defs/Sealed" }]
+        } } } }
+      },
+      "else": { "properties": { "detail": { "properties": { "effect": { "$ref": "#/$defs/ReversalEffect" } } } } }
     },
     "Routing": {
       "type": "object",
@@ -401,6 +412,29 @@
         "after": { "type": "object", "description": "The fields the call sets and their values, so a preview and the result can be compared (J§7.1)." },
         "serverSet": { "type": "array", "items": { "type": "string" }, "description": "In a preview: JSON Pointers into this effect that the server fills in itself, skipped when comparing (J§7.1)." }
       }
+    },
+    "PlanPreview": {
+      "description": "A compensate or final participant's signed dry run of one branch of a Plan (§5.6). Changes nothing.",
+      "type": "object",
+      "required": ["type", "previewId", "txnId", "branchId", "operationDigest", "certainty", "issuedAt", "expiresAt", "issuer", "signature"],
+      "properties": {
+        "type": { "const": "hatp.preview" },
+        "previewId": { "type": "string" },
+        "txnId": { "type": "string" },
+        "branchId": { "type": "string" },
+        "operationDigest": { "$ref": "#/$defs/Digest", "description": "SHA-256 over JCS({ txnId, branchId, participant, tier, operation })." },
+        "certainty": { "enum": ["exact", "predicted", "none"] },
+        "effect": { "$ref": "#/$defs/Effect" },
+        "preconditions": { "type": "array", "items": { "$ref": "#/$defs/Precondition" }, "description": "What the dry run read. Prepare votes no with PREVIEW_STALE if any of it moved." },
+        "caller": { "type": "string", "description": "The authenticated caller that asked for it." },
+        "issuedAt": { "$ref": "#/$defs/Timestamp" },
+        "expiresAt": { "$ref": "#/$defs/Timestamp" },
+        "issuer": { "type": "string" },
+        "signature": { "$ref": "#/$defs/Signature" }
+      },
+      "if": { "properties": { "certainty": { "const": "none" } } },
+      "then": { "not": { "required": ["effect"] } },
+      "else": { "required": ["effect"] }
     },
     "Preview": {
       "description": "A participant's signed dry run of one exact call (J§7.1). Changes nothing.",

@@ -2,7 +2,9 @@
 import { plannedAmount, withTolerance } from "./amounts.ts";
 import type { FencingGuard } from "./locks.ts";
 import { planDigest, signObject, verifyObject } from "./crypto.ts";
-import { disclosureProblem, isSealed } from "./sealing.ts";
+import type { Effect, PreviewCertainty } from "./journal.ts";
+import { branchPreview, planPreviewProblem, signPlanPreview } from "./previews.ts";
+import { disclosureProblem, isSealed, seal } from "./sealing.ts";
 import type { Signer } from "./crypto.ts";
 import { HatpError } from "./types.ts";
 import type {
@@ -16,11 +18,13 @@ import type {
   Phase,
   PhaseRequest,
   Plan,
+  PlanPreview,
   Precondition,
   PrepareRequest,
   Quote,
   Receipt,
   RenewRequest,
+  RequestContext,
   Tier,
   Vote,
 } from "./types.ts";
@@ -57,7 +61,17 @@ export interface OperationHandler {
    * hold: convert hold into effect. compensate/final: perform the effect.
    * Throw only when the effect did not happen: the coordinator treats it as a definite failure.
    */
-  commit(args: Record<string, unknown>, ctx: OperationContext): Promise<{ compensationToken?: string; detail?: Record<string, unknown> }>;
+  commit(args: Record<string, unknown>, ctx: OperationContext): Promise<{
+    compensationToken?: string;
+    detail?: Record<string, unknown>;
+    /** What the commit changed, in the preview's format, so the two can be compared (spec §5.6). Goes in the receipt. */
+    effect?: Effect;
+  }>;
+  /**
+   * compensate and final tiers: a dry run of this exact call, for the approver to see (spec §5.6). Changes nothing.
+   * `exact` only if the commit can do nothing else. `preconditions` pin it to the versions it read, and need `observe`.
+   */
+  preview?(args: Record<string, unknown>, ctx: OperationContext): Promise<{ certainty: PreviewCertainty; effect?: Effect; preconditions?: Precondition[] }>;
   /** hold: release the hold. Others: usually nothing to do. */
   abort?(args: Record<string, unknown>, ctx: OperationContext): Promise<void>;
   /** compensate tier only. */
@@ -137,6 +151,18 @@ export function createResourceParticipant(opts: ResourceParticipantOptions): Par
       opts.signer,
     );
 
+  /** Why the preview a branch carries doesn't hold any more, or was never this participant's (spec §5.6). */
+  function previewProblem(req: PrepareRequest, handler: OperationHandler, caller: string | undefined): string | undefined {
+    const planned = req.plan.branches.find((b) => b.branchId === req.branchId)!;
+    if (planned.preview === undefined) return undefined;
+    const p = branchPreview(planned, req.disclosures);
+    if (!p) return "the preview is sealed and its value was not disclosed";
+    if (!handler.preview) return `${planned.operation.tool} offers no preview`;
+    const problem = planPreviewProblem(p, req.plan, planned, { keys: opts.signer.publicJwk, now: now() });
+    if (problem) return problem;
+    return p.caller !== undefined && p.caller !== caller ? "the preview was made for another caller" : undefined;
+  }
+
   function context(req: PrepareRequest): { branch: Branch; handler: OperationHandler } {
     if (planDigest(req.plan) !== req.planDigest) throw new HatpError("PLAN_MISMATCH", "plan digest does not match plan");
     const planned = req.plan.branches.find((b) => b.branchId === req.branchId);
@@ -208,7 +234,17 @@ export function createResourceParticipant(opts: ResourceParticipantOptions): Par
       return { amount: q.amount, quoteRef, validUntil, maxHoldSeconds: opts.maxHoldSeconds, receipt: receipt("quote", req, req.planDigest, "quoted", { amount: q.amount, quoteRef }) };
     },
 
-    async prepare(req: PrepareRequest): Promise<Vote> {
+    async preview(req: PrepareRequest, from: RequestContext = {}): Promise<PlanPreview> {
+      const { branch, handler } = context(req);
+      if (!handler.preview || handler.tier === "hold") throw new HatpError("NOT_SUPPORTED", `${branch.operation.tool} offers no preview`);
+      const dry = await handler.preview(branch.operation.arguments, { txnId: req.txnId, branchId: req.branchId, plan: req.plan, branch });
+      // Without `observe`, nothing could tell later that what the preview read has moved.
+      if (dry.preconditions?.length && !handler.observe) throw new HatpError("NOT_SUPPORTED", `${branch.operation.tool}'s preview is pinned to versions it can't check again`);
+      const planned = req.plan.branches.find((b) => b.branchId === req.branchId)!; // the digest covers the arguments as the plan carries them
+      return signPlanPreview(opts.signer, { plan: req.plan, branch: planned, ...dry, caller: from.caller, now: now() });
+    },
+
+    async prepare(req: PrepareRequest, from: RequestContext = {}): Promise<Vote> {
       const existing = branches.get(key(req.txnId, req.branchId));
       if (existing) await expireIfNeeded(existing);
       // Idempotent, except that a released hold may be placed again (spec §6.2).
@@ -225,7 +261,22 @@ export function createResourceParticipant(opts: ResourceParticipantOptions): Par
 
       const ctx: OperationContext = { txnId: req.txnId, branchId: req.branchId, plan: req.plan, branch };
       const stale = fenceProblem(handler, branch.operation.arguments);
-      let outcome: PrepareOutcome = stale ? { ok: false, code: stale.code, message: stale.message } : await handler.prepare(branch.operation.arguments, ctx);
+      const unusable = previewProblem(req, handler, from.caller);
+      let outcome: PrepareOutcome = stale ? { ok: false, code: stale.code, message: stale.message }
+        : unusable ? { ok: false, code: "PREVIEW_STALE", message: unusable }
+        : await handler.prepare(branch.operation.arguments, ctx);
+      // What the preview read must still hold now, and is checked again at commit with what this dry run read.
+      const pinned = branchPreview(req.plan.branches.find((b) => b.branchId === req.branchId)!, req.disclosures)?.preconditions;
+      if (outcome.ok && pinned) {
+        const read = outcome.preconditions ?? [];
+        const rest = pinned.filter((p) => !read.some((r) => r.resource === p.resource));
+        const current = [...read, ...(rest.length ? await handler.observe!(rest.map((p) => p.resource), branch.operation.arguments, ctx) : [])];
+        const moved = changed(pinned, current);
+        if (moved) {
+          await handler.abort?.(branch.operation.arguments, { ...ctx, holdRef: outcome.holdRef });
+          outcome = { ok: false, code: "PREVIEW_STALE", message: `${moved} since the preview` };
+        } else outcome = { ...outcome, preconditions: [...read, ...rest] };
+      }
       const short = outcome.ok && outcome.amount ? understated(req.plan, branch, outcome.amount) : undefined;
       if (outcome.ok && short) {
         await handler.abort?.(branch.operation.arguments, { ...ctx, holdRef: outcome.holdRef });
@@ -292,9 +343,13 @@ export function createResourceParticipant(opts: ResourceParticipantOptions): Par
           throw new HatpError("COMMIT_FAILED", (e as Error).message); // definite: the effect did not happen
         }
         rec.state = "COMMITTED";
+        // Arguments that were sealed say this plan holds personal values: what the call changed is sealed too (spec §8.6).
+        const sealed = out.effect && isSealed(rec.ctx.plan.branches.find((b) => b.branchId === req.branchId)?.operation.arguments) ? seal(out.effect) : undefined;
+        const effect = sealed?.seal ?? out.effect;
         const result: CommitResult = {
           compensationToken: out.compensationToken,
-          receipt: receipt("commit", req, req.planDigest, "committed", { ...out.detail, compensationToken: out.compensationToken }),
+          ...(sealed ? { disclosures: { [sealed.seal.sealed]: sealed.disclosure } } : {}),
+          receipt: receipt("commit", req, req.planDigest, "committed", { ...out.detail, ...(effect ? { effect } : {}), compensationToken: out.compensationToken }),
         };
         rec.results.set("commit", result);
         return result;

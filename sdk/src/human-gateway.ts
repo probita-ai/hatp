@@ -3,7 +3,7 @@
 // expiry, enforces quorum, and returns approvals signed over the plan digest.
 import { amountProblem, exact, finalsProblem, halfDoneRisk, withTolerance } from "./amounts.ts";
 import { nonce, planDigest, signObject } from "./crypto.ts";
-import type { Signer } from "./crypto.ts";
+import type { KeyRing, Signer } from "./crypto.ts";
 import { actionAmount, actionChallenge, actionDigest } from "./actions.ts";
 import type { Action, ActionApproval, ActionRequirement, AskApproveRequest, AskApproveResult } from "./actions.ts";
 import { parseHumanAddress } from "./directory.ts";
@@ -15,10 +15,22 @@ import { appendFileSync, readFileSync } from "node:fs";
 import { setLongTimeout } from "./timers.ts";
 import type { LongTimer } from "./timers.ts";
 import { HatpError } from "./types.ts";
-import type { ReversalPlan } from "./journal.ts";
-import { disclosureProblem, isSealed, opened } from "./sealing.ts";
+import type { Effect, PreviewCertainty, ReversalPlan } from "./journal.ts";
+import { branchPreview, planPreviewProblem } from "./previews.ts";
+import { disclosureProblem, opened, sealsIn } from "./sealing.ts";
 import type { Disclosures } from "./sealing.ts";
 import type { Approval, ApprovalGroup, Assurance, Signature, CommitResult, Estimate, HatpCode, HumanCard, Money, Participant, PhaseRequest, Plan, PrepareRequest, Receipt, Routing, StatusRequest, TightenRequest, Vote, WebAuthnAssertion } from "./types.ts";
+
+/** What a participant says committing its step will change (spec §5.6). Participant-written: channels label it so. */
+export interface AskPreview {
+  /** MUST be shown beside the effect: only `exact` is more than a prediction. */
+  certainty: PreviewCertainty;
+  effect?: Effect;
+  /** The gateway checked the participant's signature (`participantKeys`). If false, channels MUST say it is unverified. */
+  verified: boolean;
+  /** A final step: if the result differs from the preview, it can't be undone. Channels SHOULD say so. */
+  irreversible: boolean;
+}
 
 /** Decision-relevant content, always rendered from the structured plan (spec §10.3). */
 export interface AskSummary {
@@ -26,7 +38,7 @@ export interface AskSummary {
   initiator: string;
   deadline: string;
   decideBy: string;
-  lines: { participant: string; tool: string; arguments: Record<string, unknown>; amount?: Money; settles?: string[]; tier: string }[];
+  lines: { participant: string; tool: string; arguments: Record<string, unknown>; amount?: Money; settles?: string[]; tier: string; preview?: AskPreview }[];
   /**
    * For a plan that accepts more than one final step (`allowMultipleFinal`, spec §5.3): for each final step after
    * the first, the irreversible steps that will already have happened if it fails. Channels MUST show it.
@@ -228,6 +240,11 @@ export interface HumanGatewayOptions {
   signer: Signer;
   directory: Directory;
   channel: HumanChannel;
+  /**
+   * Participants' keys. With them, a plan carrying a preview its participant didn't sign gets PLAN_INVALID, and asks
+   * mark previews `verified` (spec §5.6). Without them, previews are shown as unverified.
+   */
+  participantKeys?: KeyRing;
   /** Milliseconds per SLA second. Default 1000; tests and demos shrink it. */
   msPerSecond?: number;
   now?: () => number;
@@ -315,7 +332,7 @@ export function routingCheck(plan: Plan, group: ApprovalGroup): Pick<Routing, "a
   }
 }
 
-export function summarize(plan: Plan, group: ApprovalGroup, disclosures?: Disclosures): AskSummary {
+export function summarize(plan: Plan, group: ApprovalGroup, disclosures?: Disclosures, participantKeys?: KeyRing): AskSummary {
   if ((plan as { hatp: string }).hatp === "0.3") return summarizeReversal(plan as unknown as ReversalPlan, group);
   // holds-first: the real held amounts are in the signed plan, so those are what the human sees.
   const held = (b: Plan["branches"][number]) => plan.holds?.branches[b.branchId]?.amount;
@@ -327,6 +344,11 @@ export function summarize(plan: Plan, group: ApprovalGroup, disclosures?: Disclo
     }
     return [...totals].map(([currency, value]) => ({ currency, value: exact(value) }));
   };
+  // Whether each preview is what it claims was settled before this ask was rendered (decideVote).
+  const previewOf = (b: Plan["branches"][number]): { preview?: AskPreview } => {
+    const p = branchPreview(b, disclosures);
+    return p ? { preview: { certainty: p.certainty, effect: p.effect, verified: !!participantKeys, irreversible: b.tier === "final" } } : {};
+  };
   const shown = (b: Plan["branches"][number]) => held(b) ?? b.amount;
   const most = (b: Plan["branches"][number]) => held(b) ?? (b.amount && { ...b.amount, value: withTolerance(b.amount.value, plan.tolerance?.amountPercent) });
   return {
@@ -334,7 +356,7 @@ export function summarize(plan: Plan, group: ApprovalGroup, disclosures?: Disclo
     initiator: plan.initiator,
     deadline: plan.deadline,
     decideBy: group.decideBy,
-    lines: plan.branches.map((b) => ({ participant: b.participant, tool: b.operation.tool, arguments: opened(b.operation.arguments, disclosures), amount: shown(b), settles: b.settles, tier: b.tier })),
+    lines: plan.branches.map((b) => ({ participant: b.participant, tool: b.operation.tool, arguments: opened(b.operation.arguments, disclosures), amount: shown(b), settles: b.settles, tier: b.tier, ...previewOf(b) })),
     totals: sum(shown),
     maxTotals: sum(most),
     ...(plan.allowMultipleFinal ? { halfDone: halfDoneRisk(plan).map((r) => ({ ifFails: step(r.ifFails), leavesDone: r.leavesDone.map(step) })) } : {}),
@@ -630,9 +652,13 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
     if (planDigest(req.plan) !== req.planDigest) return no("PLAN_MISMATCH", "plan digest does not match plan");
     // A human approves only what they can see: every sealed value must be disclosed to the gateway (spec §8.6).
     for (const b of (req.plan as Plan).branches ?? []) {
-      const a = b.operation?.arguments;
-      const problem = isSealed(a) ? disclosureProblem(a.sealed, req.disclosures?.[a.sealed]) : undefined;
-      if (problem) return no("PLAN_MISMATCH", `branch ${b.branchId}'s arguments are sealed: ${problem}`);
+      for (const s of sealsIn([b.operation?.arguments, b.preview])) {
+        const problem = disclosureProblem(s, req.disclosures?.[s]);
+        if (problem) return no("PLAN_MISMATCH", `branch ${b.branchId}'s values are sealed: ${problem}`);
+      }
+      // Nor are they shown a preview that isn't the participant's own, for exactly this branch (spec §5.6).
+      const preview = b.preview === undefined ? undefined : planPreviewProblem(branchPreview(b, req.disclosures)!, req.plan, b, { keys: opts.participantKeys });
+      if (preview) return no("PLAN_INVALID", `branch ${b.branchId}'s preview: ${preview}`);
     }
     let group: ApprovalGroup;
     let candidates: string[];
@@ -663,7 +689,7 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
     };
     inflight.set(key, { ctl: txnCtl, reschedule });
     const roleAddress = group.address.split("?")[0];
-    const summary = summarize(req.plan, group, req.disclosures);
+    const summary = summarize(req.plan, group, req.disclosures, opts.participantKeys);
 
     reschedule();
     const { approvals, rejected } = await askUntilDecided<Approval>({
