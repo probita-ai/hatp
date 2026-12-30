@@ -81,6 +81,24 @@ const airline = mcpParticipant("mcp://airline.example/hatp", client, { keyring }
 const coordinator = createCoordinator({ id, signer, participants: (id) => [airline /* … */].find((p) => p.id === id), keyring });
 ```
 
+## Callers from other organisations
+
+A server that agents of other organisations can reach should check who is calling ([spec §4.6](https://github.com/probita-ai/hatp/blob/main/spec/hatp-v0.1.md)). Give it a trust guard, and every `hatp/*` method that `serveHatp` serves needs a request signed by an agent whose organisation you listed:
+
+```ts
+import { createTrustGuard } from "hatp-protocol";
+
+const trust = createTrustGuard({ self: "mcp://airline.example/hatp", partners: { "acme.com": { maxAmounts: [{ value: 5000, currency: "USD" }] } } });
+serveHatp(server, airline, capability, { trust });
+
+// The caller signs with the key its own organisation publishes:
+const airline = mcpParticipant("mcp://airline.example/hatp", client, { keyring, signer, keys: discovery.gateway?.keys });
+```
+
+- The proof travels in `_meta["hatp/caller"]`. `mcpDirectory` and `mcpLocks` take `signer` too, and `mcpRequester(id, client, { signer })` sends any other `hatp/*` request.
+- The guard doesn't cover `tools/call`, `hatp/ask/*` or `hatp/journal/*`. Protect those with your server's own authentication.
+- `serveHatp(…, { coordinator: createCoordinatorService({ coordinator }) })`, with the role `coordinator`, takes plans from other agents. `serveHatp(…, { calls: createCallService(…) })`, with the role `calls`, serves [live sessions](https://github.com/probita-ai/hatp/blob/main/spec/hatp-calls.md): use `createCallClient(mcpRequester(…))` on the other side. Both need `trust`, or `caller` if your transport authenticates agents.
+
 ## Client: look up humans from a remote Directory
 
 `mcpDirectory` lets an agent find who can approve something before it builds a plan:

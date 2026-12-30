@@ -8,6 +8,8 @@ An open protocol that lets AI agents **find the right human**, run **multi-step 
 |---|---|
 | [spec/hatp-v0.1.md](spec/hatp-v0.1.md) | Protocol spec v0.1: Discovery, Transactions, Evidence, MCP binding |
 | [spec/schemas/hatp.schema.json](spec/schemas/hatp.schema.json) | JSON Schema for all core types |
+| [spec/hatp-a2a-v1.md](spec/hatp-a2a-v1.md) | HATP over A2A, for other organisations' gateways, participants and coordinators |
+| [spec/hatp-calls.md](spec/hatp-calls.md) | Live sessions: calls between humans and agents, and their upgrade to a transaction |
 | [sdk/](sdk/) | TypeScript reference SDK, [`hatp-protocol`](https://www.npmjs.com/package/hatp-protocol) on npm (zero runtime dependencies, Node ≥ 23.6) |
 | [mcp/](mcp/) | MCP binding, `hatp-mcp`: participants and Human Gateways as MCP servers |
 | [demo/](demo/) | Trip-booking demos: a browser approver, and tool servers over MCP |
@@ -292,11 +294,24 @@ Shipped in 0.3.3: the rest of the 0.3.x plan.
 
 Upgrading from 0.3.2? See [the upgrade notes](sdk/README.md#upgrading-to-033).
 
-Next:
+Shipped in 0.4.0: work across organisations, and live sessions.
 
-- **0.3.x:** previews in transaction Plans. Live calls and the A2A binding follow in v0.4. See spec [§11](spec/hatp-v0.1.md).
+- **Previews in transaction Plans** (#62, spec §5.6): before the human approves, each step without a hold gives a signed dry run of what it will change. It goes into the plan the human signs, the step refuses if the record moved since, and the record notes where the result differed.
+- **Trust across organisations** (#50, spec §4.6): every request is signed by the calling agent, whose own domain vouches for its key. `createTrustGuard` admits only the partners you list, within limits you set, and nobody can touch another organisation's transaction. The approver sees which organisation is really asking.
+- **The A2A binding** (#49, [spec/hatp-a2a-v1.md](spec/hatp-a2a-v1.md)): a coordinator can enlist another organisation's Human Gateway or participant over A2A 1.0, and an agent can submit a plan to another organisation's coordinator and follow it as an A2A task.
+- **Live sessions** (#48, [spec/hatp-calls.md](spec/hatp-calls.md)): any human or agent can dial another, with hold, transfer, conference and a data channel between agents. Nothing said on a call approves anything: an *upgrade* turns it into a transaction the human confirms with a passkey.
 
-## Status and known gaps (0.3.3)
+Upgrading from 0.3.3? See [the upgrade notes](sdk/README.md#upgrading-to-040).
+
+Next: feedback from real use across organisations. See spec [§11](spec/hatp-v0.1.md) for the roadmap and [§12](spec/hatp-v0.1.md) for open issues.
+
+## Status and known gaps (0.4.0)
+
+- Cross-organisation trust has been tested between local servers, not yet between real organisations. A partner's limits apply to the amounts its plans declare, and participants check that a plan declares their real cost. A key revoked at the partner's domain is noticed within `cacheSeconds` (5 minutes by default).
+- A trust guard keeps used proofs, and which organisation opened each transaction, in memory. Give it durable `bindings`, or after a restart it refuses to commit transactions prepared before it. Several replicas need shared `bindings`, and each keeps its own list of used proofs: a replayed request can reach another replica, where HATP's idempotent methods limit what it does.
+- Over MCP, `trust` doesn't cover `hatp/ask/*`, `hatp/journal/*` or `tools/call`. Those have no A2A binding yet either, and a late decision isn't pushed over A2A.
+- A call service does the signalling only. Voice and video need your own WebRTC, SIP or telephony. Calls live in the memory of one process and don't survive a restart.
+- A coordinator that takes plans from others (`createCoordinatorService`) keeps in memory who submitted what. After a restart, `recover` finishes the transactions, but their initiators can no longer ask about them.
 
 - A coordinator recovers from its decision log (`recover`, `readFileLog`), and a gateway from its `stateLog` (`recover`, `readGatewayLog`). An ask waiting through an MCP task does not survive a gateway restart: the task stays `working` until the requester gives up at `decideBy`. Without `pending`, a gateway holds `prepare` open, and a restart drops it: the coordinator's `prepare` fails and the transaction aborts.
 - A deferred vote that was still open at a restart is asked again from the start. A human who clicked while the gateway was down has to decide again.
