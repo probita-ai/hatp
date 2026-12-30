@@ -5,11 +5,11 @@
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
-  actionDigest, callDigest, canonicalize, createRecorder, createSigner, executeReceipt, hashObject, KeyRing,
+  actionDigest, callDigest, canonicalize, createCoordinator, createRecorder, createResourceParticipant, createSigner, executeReceipt, hashObject, KeyRing,
   MemoryVault, planDigest, rotateSigner, runHeaderDigest, sealDigest, signObject, toolDigest, verifyObject, verifyRecord, verifyRunRecord,
   withoutDisclosures,
 } from "../src/index.ts";
-import type { Action, Disclosures, Jwk, JournalEntry, JournalServer, Receipt, RunEvent, RunRecord, Signature, Signer, TransactionRecord } from "../src/index.ts";
+import type { Action, Disclosures, Effect, Jwk, JournalEntry, JournalServer, Receipt, RunEvent, RunRecord, Signature, Signer, TransactionRecord } from "../src/index.ts";
 import { buildWorld, tripPlan } from "./fixtures.ts";
 
 export interface Vectors {
@@ -71,8 +71,8 @@ async function transactions(): Promise<Vectors["records"]> {
     const { ok, problems } = verifyRecord(rec, w.keyring);
     out.push({ name, kind: "transaction", rule, record: rec, keys: w.keyring.list(), valid: ok, problems });
   };
-  const planted = (mutate: (c: TransactionRecord) => void, o: { resign?: boolean } = {}) => {
-    const c = structuredClone(record);
+  const planted = (mutate: (c: TransactionRecord) => void, o: { resign?: boolean; from?: TransactionRecord } = {}) => {
+    const c = structuredClone(o.from ?? record);
     mutate(c);
     if (o.resign === false) return c;
     // What a dishonest coordinator would do: rebuild the event chain, then sign again.
@@ -94,6 +94,30 @@ async function transactions(): Promise<Vectors["records"]> {
   add("T8", "sealed arguments with a disclosure erased: the record still verifies (§8.6)", { ...sealed, disclosures: Object.fromEntries(Object.entries(sealed.disclosures!).slice(1)) }, sealedWorld);
   const [d] = Object.keys(sealed.disclosures!);
   add("T9", "a disclosure that doesn't match its seal (§8.6)", { ...sealed, disclosures: { ...sealed.disclosures, [d]: { ...sealed.disclosures![d], value: { card: "someone-else" } } } }, sealedWorld);
+
+  // A step whose result differs from the preview the approver saw.
+  const world = buildWorld();
+  world.keyring.add(coordinator.publicJwk);
+  const crmSigner = createSigner("mcp://crm.acme.com/hatp");
+  world.keyring.add(crmSigner.publicJwk);
+  const effect = (stage: string): Effect => ({ summary: `Deal D-881 stage: Proposal → ${stage}`, resource: "crm://acme/deal/D-881", after: { stage } });
+  const read = async () => [{ resource: "crm://acme/deal/D-881", version: "v12" }];
+  const crm = createResourceParticipant({ id: crmSigner.id, signer: crmSigner, operations: { update_deal: {
+    tier: "compensate", observe: read,
+    async preview() { return { certainty: "predicted", effect: effect("Won"), preconditions: await read() }; },
+    async prepare() { return { ok: true }; },
+    async commit() { return { effect: effect("Won, pending review"), compensationToken: "ctk_1" }; },
+    async compensate() {},
+  } } });
+  const base = tripPlan();
+  const deviated = await createCoordinator({
+    id: coordinator.id, signer: coordinator, participants: (id) => [crm, world.gateway, world.airline].find((p) => p.id === id), gateways: { "acme.com": world.gateway.id }, keyring: world.keyring,
+  }).run({ ...base, branches: [base.branches[0], { branchId: "deal", participant: crm.id, tier: "compensate", operation: { tool: "update_deal", arguments: { deal: "D-881", stage: "Won" } } }] });
+  add("T10", "a step's result differs from its preview, and the record says so (§5.6)", deviated, world);
+  add("T11", "the same record with the deviation left out (§5.6)", planted((c) => {
+    c.events = c.events.filter((e) => e.type !== "deviation");
+    c.events.forEach((e, i) => { e.seq = i; });
+  }, { from: deviated }), world);
   return out;
 }
 
@@ -212,7 +236,7 @@ export async function buildVectors(): Promise<Vectors> {
 
   const records = [...(await transactions()), ...(await runs())];
   for (const r of records) {
-    const planted = !/^(T1|T7|T8|R1|R11|R12|R15)$/.test(r.name);
+    const planted = !/^(T1|T7|T8|T10|R1|R11|R12|R15)$/.test(r.name);
     if (planted === r.valid) throw new Error(`${r.name}: expected ${planted ? "problems" : "none"}, got ${JSON.stringify(r.problems)}`);
   }
   return {

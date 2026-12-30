@@ -149,6 +149,64 @@ const coordinator = createCoordinator({ id, signer, participants, keyring, gatew
 
 To publish one, serve a JSON document of type `OrgDiscovery`; `validateDiscovery(doc, org)` checks it before you do.
 
+## Working with other organisations
+
+Your domain vouches for your agents' keys, and each side lists which organisations it deals with (spec §4.6). Say `travel.example` runs a coordinator that needs an approval from someone at `acme.com`. Travel lists its coordinator in its discovery document:
+
+```json
+"agents": [{ "id": "agent://travel.example/coordinator", "roles": ["coordinator"], "keys": [{ "kid": "agent://travel.example/coordinator#key-1", "…": "…" }] }]
+```
+
+Acme serves its Human Gateway over [A2A](../spec/hatp-a2a-v1.md), to its partners only:
+
+```ts
+import { createServer } from "node:https";
+import { a2aListener, createA2AService, createHumanGateway, createTrustGuard } from "hatp-protocol";
+
+const id = "mcp://gateway.acme.com/hatp";
+const gateway = createHumanGateway({ id, signer, directory, channel, pending: {} });   // HTTP can't wait for a human
+const trust = createTrustGuard({ self: id, partners: {
+  "travel.example": { actions: ["approve.spend"], maxAmounts: [{ value: 5000, currency: "USD" }] },
+} });
+const service = createA2AService({ id, url: "https://gateway.acme.com/a2a", keys: [signer.publicJwk], trust, participant: gateway, participantRole: "human-gateway" });
+createServer(tls, a2aListener(service)).listen(443);
+```
+
+Travel connects to it from Acme's discovery document:
+
+```ts
+import { a2aParticipant, connectOrg, createCoordinator, fetchDiscovery, gatewaysFrom } from "hatp-protocol";
+
+const acme = await fetchDiscovery("acme.com");
+const acmeGateway = a2aParticipant(await connectOrg(acme.gateway, { signer, keyring }));
+const coordinator = createCoordinator({ id: signer.id, signer, keyring, gateways: gatewaysFrom([acme]), participants: (id) => [airline, acmeGateway].find((p) => p.id === id) });
+```
+
+- `signer.id` must be the `agent://` id your document lists. Anyone not listed, over a limit, or replaying a request is refused before anybody is asked.
+- **In your channel,** show `ask.summary.coordinator` when its `org` isn't the approver's own, and mark the names in `unverified`: they are only that coordinator's word.
+- Give the guard durable `bindings` where the gateway's or participant's own state is durable.
+- The same guard works over MCP: `serveHatp(server, participant, capability, { trust })` in `hatp-mcp`.
+- To take plans from other organisations' agents, pass `coordinator: createCoordinatorService({ coordinator })`. They submit with `a2aCoordinator(peer).run(plan)`.
+
+## Live sessions
+
+A call service lets humans and agents dial each other ([spec/hatp-calls.md](../spec/hatp-calls.md)). It does the signalling and the data channel; you bring the voice or video (WebRTC, SIP, a telephony provider) in `ring`:
+
+```ts
+import { createCallClient, createCallService } from "hatp-protocol";
+
+const calls = createCallService({ id, signer, directory, coordinator,
+  async ring(invite, human, signal) { /* ring their phone; resolve when they answer */ return { accept: true, media: [{ kind: "voice", protocol: "webrtc", description: { sdp } }] }; },
+});
+const call = createCallClient((method, params) => calls.handle(method, params, { caller: "agent://acme.com/travel-bot" }));
+
+const { callId } = await call.invite({ to: "human://acme.com/role/finance-approver", offer: [{ kind: "voice", protocol: "webrtc", description: { sdp } }], purpose: "Boston trip" });
+// … they talk, and agree on a trip …
+await call.upgrade({ callId, plan });   // asks the human for their passkey, over the exact plan
+```
+
+What is said on a call approves nothing. The plan needs an approval group addressed to a human on the call, with `assurance: "human-signed"`. `call.record({ callId })` returns the signed Call Record, with digests of what was sent and no content; `verifyCallRecord` checks it. Across processes, pass an A2A peer's `request`, or `mcpRequester` from `hatp-mcp`, to `createCallClient`.
+
 ## Evidence
 
 Every vote, approval and outcome is signed (Ed25519) over a SHA-256 digest of the canonical plan (RFC 8785). An approval records who decided, how they were authenticated, and everyone who was asked on the way. `verifyRecord(record, keyring)` checks the record offline: every signature, the hash chain of events, that each participant voted yes on the same plan, that each approval group reached its quorum, and that each approver is among the humans the gateway asked.
@@ -188,6 +246,11 @@ Approvals are `gateway-attested` by default. For `human-signed` approvals, put a
 | `createApprovalGate`, `actionDigest`, `toolDigest`, `paymentTermsProblem` | What a gated server checks before a tool runs (SEP §6), and the check a payer runs on a paid tool's terms (SEP §6.1). |
 | `Directory`, `signCard` | Issuer-signed Human Cards and ranked resolution by role, skill, authority and load. `list()` returns cards as issued, without live fields. |
 | `fetchDiscovery`, `validateDiscovery`, `issuerKeys`, `gatewaysFrom` | An organisation's `/.well-known/human-card.json`: its Directory, Gateway and card issuer keys. |
+| `createTrustGuard(opts)`, `signRequest` | Who may call, across organisations (spec §4.6): checks each request's caller proof against the caller's own domain, and your limits for that partner. |
+| `createA2AService`, `a2aListener`, `connectA2A`, `connectOrg`, `a2aParticipant`, `a2aCoordinator` | HATP over A2A 1.0 ([spec/hatp-a2a-v1.md](../spec/hatp-a2a-v1.md)), both sides. |
+| `createCoordinatorService({ coordinator })` | Takes plans from other agents: `hatp/txn/begin` and `hatp/txn/status` (spec §7.8). |
+| `createCallService`, `createCallClient`, `verifyCallRecord` | Live sessions ([spec/hatp-calls.md](../spec/hatp-calls.md)). |
+| `signPlanPreview`, `operationDigest`, `branchDeviation` | Previews in transaction Plans (spec §5.6). |
 | `verifyRecord(record, keyring, { cards? })` | Offline verification of a Transaction Record, including routing; with `cards`, also checks passkey signatures. |
 | `planTotals`, `plannedAmount`, `authorityAmounts`, `routingCheck`, `amountProblem` | What a plan spends and what must be checked, computed the same way by every party. |
 | `approvalChallenge`, `verifyHumanSignature`, `webauthnKeyFromSpki` | Passkey approvals (spec §8.4.1). |
@@ -196,6 +259,17 @@ Approvals are `gateway-attested` by default. For `human-signed` approvals, put a
 | `seal`, `opened`, `MemoryVault`, `DirectoryVault` | Sealed values (spec §8.6, J§6.5): records chain and sign a salted digest, and carry the value apart as a disclosure that can be erased. |
 | `signPreview`, `previewDeviation`, `previewProblem` | Effect previews (J§7.1): a participant's signed dry run of one call, and the comparison with what the call did. |
 | `checkParticipant`, `checkJournalServer` | The conformance suite's behaviour checks ([spec/conformance.md](../spec/conformance.md)), run against your own participant or journal server. A passing journal server's undo is listed in `exercised`. |
+
+## Upgrading to 0.4.0
+
+**From 0.3.3**, code that runs keeps running. What to know:
+
+- **Previews in Plans.** If a `compensate` or `final` operation has a `preview` handler and the plan has an approval group, the coordinator asks for a preview before anyone approves, and writes it into the plan. Such an operation also needs `observe`. Turn it off with `createCoordinator({ previews: false })`. A plan you submit must not carry `preview` itself. Give the gateway `participantKeys` so it can check previews, and show `summary.lines[].preview` in your channel.
+- **Commit results** may carry `effect`. If it differs from the preview, the record gets a `deviation` event and `onDeviation` is called. Nothing is undone.
+- **New error codes:** `CALLER_UNTRUSTED`, `CALL_UNKNOWN`, `MEDIA_INCOMPATIBLE`. If you treat an `HatpError` from a commit as proof that nothing happened, use `provesNotPerformed(e)` instead: `CALLER_UNTRUSTED` refuses only one attempt, and `OUTCOME_UNKNOWN` never was such proof.
+- **Discovery documents** may have `agents`, and `a2a` and `keys` on an endpoint. `fetchDiscovery` now gives up after 10 seconds (`timeoutMs`).
+- **Asks** may carry `summary.coordinator` and `summary.fromCall`. If you serve gateways to other organisations, your channel must show the first.
+- **`hatp-mcp` 0.4.0** needs `hatp-protocol` 0.4.0.
 
 ## Upgrading to 0.3.3
 

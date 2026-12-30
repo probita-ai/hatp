@@ -1,5 +1,6 @@
 // Core HATP v0.1 types. Mirrors spec/schemas/hatp.schema.json.
-import type { Disclosures } from "./sealing.ts";
+import type { Effect, PreviewCertainty } from "./journal.ts";
+import type { Disclosures, Sealed } from "./sealing.ts";
 
 export type Tier = "hold" | "compensate" | "final";
 
@@ -89,6 +90,35 @@ export interface Branch {
   amount?: Money;
   /** Branches this one pays for. Its planned amount is their sum, and it states no `amount` of its own (spec §5.1). */
   settles?: string[];
+  /**
+   * The participant's signed dry run of this branch (spec §5.6), written by the coordinator before the plan is
+   * digested, so every approval covers it. Compensate and final branches only. Sealed when the arguments are.
+   */
+  preview?: PlanPreview | Sealed;
+}
+
+/**
+ * A compensate or final participant's signed dry run of one branch (spec §5.6): what committing it would change,
+ * found out without changing anything. The transaction form of the Journal's preview (J§7.1).
+ */
+export interface PlanPreview {
+  type: "hatp.preview";
+  previewId: string;
+  txnId: string;
+  branchId: string;
+  /** `operationDigest`: this branch, participant, tier, tool and arguments. */
+  operationDigest: string;
+  /** `exact`: the commit will do this. `predicted`: it should; the result may differ. `none`: nothing to show. */
+  certainty: PreviewCertainty;
+  effect?: Effect;
+  /** What the dry run read. The participant votes no with PREVIEW_STALE if any of it moved, and checks it again at commit. */
+  preconditions?: Precondition[];
+  /** Who asked, when the transport authenticated them. A prepare from anyone else is refused. */
+  caller?: string;
+  issuedAt: string;
+  expiresAt: string;
+  issuer: string;
+  signature?: Signature;
 }
 
 export interface ApprovalGroup {
@@ -142,6 +172,8 @@ export interface Plan {
    * which steps could end half done. Like Narayana's `allowMultipleLastResources`, it is off by default.
    */
   allowMultipleFinal?: boolean;
+  /** The live session this plan was agreed on (spec/hatp-calls.md §6). Written by the call service. */
+  fromCall?: string;
   /** txnId of the transaction this one recovers from (spec §6.5). */
   recoveryOf?: string;
   /** What the principal consented to in advance, should recovery be needed. */
@@ -317,7 +349,15 @@ export interface Estimate {
 
 export interface CommitResult {
   compensationToken?: string;
+  /** The value behind `receipt.detail.effect` when it is sealed (spec §8.6). */
+  disclosures?: Disclosures;
   receipt: Receipt;
+}
+
+/** What the binding that received a request knows about its sender, never what the request itself claims. */
+export interface RequestContext {
+  /** The authenticated caller: an agent id a trust guard verified (spec §4.6), or the transport's client id. */
+  caller?: string;
 }
 
 /**
@@ -326,12 +366,14 @@ export interface CommitResult {
  */
 export interface Participant {
   id: string;
+  /** Compensate and final branches: a signed dry run, before the plan is digested (spec §5.6). Changes nothing. */
+  preview?(req: PrepareRequest, ctx?: RequestContext): Promise<PlanPreview>;
   quote?(req: PrepareRequest): Promise<Quote>;
   /** Human Gateways: worst-case decision time for an approval group (spec §7.9). */
   estimate?(req: PrepareRequest): Promise<Estimate>;
   /** Human Gateways: shorten an approval group's deadline to fit the tightest hold (spec §7.10). */
   tighten?(req: TightenRequest): Promise<{ decideBy: string; receipt: Receipt }>;
-  prepare(req: PrepareRequest): Promise<Vote>;
+  prepare(req: PrepareRequest, ctx?: RequestContext): Promise<Vote>;
   /** The current vote for a branch that voted `pending`: the final vote once there is one (spec §7.7). */
   status?(req: StatusRequest): Promise<Vote>;
   commit(req: PhaseRequest): Promise<CommitResult>;
@@ -414,6 +456,11 @@ export type HatpCode =
   | "COMMIT_FAILED"
   | "PRECONDITION_CHANGED"
   | "NOT_SUPPORTED"
+  /** The caller, or its right to make this request, could not be verified (spec §4.6). Says nothing about earlier attempts. */
+  | "CALLER_UNTRUSTED"
+  // Live sessions (spec/hatp-calls.md §7)
+  | "CALL_UNKNOWN"
+  | "MEDIA_INCOMPATIBLE"
   | "ACTION_MISMATCH"
   | "APPROVAL_REQUIRED"
   | "APPROVAL_INVALID"
@@ -426,6 +473,14 @@ export type HatpCode =
   | "PREVIEW_STALE"
   | "UNDO_POLICY_BLOCKED"
   | "RUN_UNKNOWN";
+
+/**
+ * Whether an error is an answer that the effect did not happen. OUTCOME_UNKNOWN says it may have, and
+ * CALLER_UNTRUSTED refuses only this attempt: an earlier one may have been let in and run (spec §5.3).
+ */
+export function provesNotPerformed(e: unknown): boolean {
+  return e instanceof HatpError && e.code !== "OUTCOME_UNKNOWN" && e.code !== "CALLER_UNTRUSTED";
+}
 
 export class HatpError extends Error {
   code: HatpCode;

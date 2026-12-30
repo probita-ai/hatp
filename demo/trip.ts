@@ -197,8 +197,10 @@ const calendar = createResourceParticipant({
   operations: {
     create_event: {
       tier: "compensate",
+      // What the approver sees for this step: a dry run, signed by the calendar (spec §5.6).
+      async preview(a) { return { certainty: "exact", effect: { summary: `New event '${a.title}' on ${a.start}`, resource: "calendar://acme.com/dana/new", after: { title: a.title, start: a.start }, serverSet: ["/resource"] } }; },
       async prepare() { say("calendar", "validated (no effect yet)"); return { ok: true }; },
-      async commit(a) { say("calendar", `${c.green}event created${c.reset}: ${a.title}`); return { compensationToken: "EVT-5521" }; },
+      async commit(a) { say("calendar", `${c.green}event created${c.reset}: ${a.title}`); return { compensationToken: "EVT-5521", effect: { summary: `Event '${a.title}' created`, resource: "calendar://acme.com/dana/EVT-5521", after: { title: a.title, start: a.start } } }; },
       async compensate(t) { say("calendar", `${c.yellow}compensated${c.reset}: deleted ${t}`); },
     },
   },
@@ -218,7 +220,7 @@ const payments = createResourceParticipant({
     },
   },
 });
-const gateway = createHumanGateway({ id: "mcp://gateway.acme.com/hatp", signer: signer("mcp://gateway.acme.com/hatp"), directory, channel });
+const gateway = createHumanGateway({ id: "mcp://gateway.acme.com/hatp", signer: signer("mcp://gateway.acme.com/hatp"), directory, channel, participantKeys: keyring });
 
 // ---------- coordinator ----------
 mkdirSync(join(here, "out"), { recursive: true });

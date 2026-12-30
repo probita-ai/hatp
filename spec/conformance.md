@@ -1,6 +1,6 @@
 # HATP conformance suite
 
-**Status:** v0.3.3. Covers HATP v0.1 ([hatp-v0.1.md](hatp-v0.1.md)) and the Journal ([hatp-journal.md](hatp-journal.md)). The Human Gateway extension has its own scenario ([SEP](sep/0000-human-gateway.md) Appendix A), and planted transaction violations are listed in [hatp-v0.1.md](hatp-v0.1.md) Appendix B.
+**Status:** v0.4.0. Covers HATP v0.1 ([hatp-v0.1.md](hatp-v0.1.md)) and the Journal ([hatp-journal.md](hatp-journal.md)). The Human Gateway extension has its own scenario ([SEP](sep/0000-human-gateway.md) Appendix A), and planted transaction violations are listed in [hatp-v0.1.md](hatp-v0.1.md) Appendix B.
 
 An implementation can check itself in two ways:
 
@@ -57,8 +57,10 @@ Checked as §8.5 says, with every participant, gateway and coordinator key in `k
 | T7 | Sealed arguments, disclosed beside the record (§8.6) | valid |
 | T8 | Sealed arguments with a disclosure erased: the record still verifies (§8.6) | valid |
 | T9 | A disclosure that doesn't match its seal (§8.6) | invalid |
+| T10 | A step's result differs from its preview, and the record says so (§5.6) | valid |
+| T11 | The same record with the deviation left out (§5.6) | invalid |
 
-T2 and T3 are signed again by the coordinator, with the event chain rebuilt: the coordinator can always do that, so only the plan digest and the gap-free `seq` of events can catch them.
+T2, T3 and T11 are signed again by the coordinator, with the event chain rebuilt: the coordinator can always do that. Only the plan digest catches T2, the gap-free `seq` of events T3, and comparing the signed preview with the signed receipt T11, whose events are renumbered too.
 
 ### 1.3 Run Records
 

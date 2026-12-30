@@ -116,7 +116,7 @@ const flatten = (v: unknown, at: string, out: Map<string, unknown>) => {
  * `after`, skipping what the preview marks `serverSet`. `summary` is prose and `version` differs by nature, so
  * neither is compared. Undefined when they agree, or when the preview showed nothing (`none`).
  */
-export function previewDeviation(preview: Preview, observed: Effect | undefined): Deviation | undefined {
+export function previewDeviation(preview: Pick<Preview, "certainty" | "effect">, observed: Effect | undefined): Deviation | undefined {
   if (preview.certainty === "none" || !preview.effect) return undefined;
   const skip = preview.effect.serverSet ?? [];
   const skipped = (at: string) => skip.some((p) => at === p || at.startsWith(`${p}/`));

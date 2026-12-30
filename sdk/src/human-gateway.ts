@@ -3,7 +3,7 @@
 // expiry, enforces quorum, and returns approvals signed over the plan digest.
 import { amountProblem, exact, finalsProblem, halfDoneRisk, withTolerance } from "./amounts.ts";
 import { nonce, planDigest, signObject } from "./crypto.ts";
-import type { Signer } from "./crypto.ts";
+import type { KeyRing, Signer } from "./crypto.ts";
 import { actionAmount, actionChallenge, actionDigest } from "./actions.ts";
 import type { Action, ActionApproval, ActionRequirement, AskApproveRequest, AskApproveResult } from "./actions.ts";
 import { parseHumanAddress } from "./directory.ts";
@@ -14,19 +14,40 @@ import { approvalChallenge, passkeysOf, verifyAssertion } from "./webauthn.ts";
 import { appendFileSync, readFileSync } from "node:fs";
 import { setLongTimeout } from "./timers.ts";
 import type { LongTimer } from "./timers.ts";
+import { orgOf } from "./trust.ts";
 import { HatpError } from "./types.ts";
-import type { ReversalPlan } from "./journal.ts";
-import { disclosureProblem, isSealed, opened } from "./sealing.ts";
+import type { Effect, PreviewCertainty, ReversalPlan } from "./journal.ts";
+import { branchPreview, planPreviewProblem } from "./previews.ts";
+import { disclosureProblem, opened, sealsIn } from "./sealing.ts";
 import type { Disclosures } from "./sealing.ts";
-import type { Approval, ApprovalGroup, Assurance, Signature, CommitResult, Estimate, HatpCode, HumanCard, Money, Participant, PhaseRequest, Plan, PrepareRequest, Receipt, Routing, StatusRequest, TightenRequest, Vote, WebAuthnAssertion } from "./types.ts";
+import type { Approval, ApprovalGroup, Assurance, Signature, CommitResult, Estimate, HatpCode, HumanCard, Money, Participant, PhaseRequest, Plan, PrepareRequest, Receipt, RequestContext, Routing, StatusRequest, TightenRequest, Vote, WebAuthnAssertion } from "./types.ts";
+
+/** What a participant says committing its step will change (spec §5.6). Participant-written: channels label it so. */
+export interface AskPreview {
+  /** MUST be shown beside the effect: only `exact` is more than a prediction. */
+  certainty: PreviewCertainty;
+  effect?: Effect;
+  /** The gateway checked the participant's signature (`participantKeys`). If false, channels MUST say it is unverified. */
+  verified: boolean;
+  /** A final step: if the result differs from the preview, it can't be undone. Channels SHOULD say so. */
+  irreversible: boolean;
+}
 
 /** Decision-relevant content, always rendered from the structured plan (spec §10.3). */
 export interface AskSummary {
+  /**
+   * The coordinator that sent this plan, as the gateway's trust guard verified it (spec §4.6). `unverified` lists
+   * the names in the plan that are only its word, because they belong to another organisation. Channels MUST show
+   * the coordinator when its organisation isn't the approver's own, and mark unverified names.
+   */
+  coordinator?: { id: string; org: string; unverified: ("initiator" | "onBehalfOf")[] };
   onBehalfOf?: string;
+  /** The live session this plan came out of (spec/hatp-calls.md §6). What was said there approves nothing. */
+  fromCall?: string;
   initiator: string;
   deadline: string;
   decideBy: string;
-  lines: { participant: string; tool: string; arguments: Record<string, unknown>; amount?: Money; settles?: string[]; tier: string }[];
+  lines: { participant: string; tool: string; arguments: Record<string, unknown>; amount?: Money; settles?: string[]; tier: string; preview?: AskPreview }[];
   /**
    * For a plan that accepts more than one final step (`allowMultipleFinal`, spec §5.3): for each final step after
    * the first, the irreversible steps that will already have happened if it fails. Channels MUST show it.
@@ -166,7 +187,7 @@ export interface LateDecision {
  * record late decisions (`recover`). `until` and `at` are epoch milliseconds.
  */
 export type GatewayLogItem =
-  | { kind: "pending"; key: string; req: PrepareRequest; until: number }
+  | { kind: "pending"; key: string; req: PrepareRequest; until: number; caller?: string }
   | { kind: "vote"; key: string; vote: Vote; until: number }
   | { kind: "ended"; key: string }
   | { kind: "withdrawn"; askId: string; subject: LateSubject; human: string; at: number; because: WithdrawnBecause }
@@ -228,6 +249,11 @@ export interface HumanGatewayOptions {
   signer: Signer;
   directory: Directory;
   channel: HumanChannel;
+  /**
+   * Participants' keys. With them, a plan carrying a preview its participant didn't sign gets PLAN_INVALID, and asks
+   * mark previews `verified` (spec §5.6). Without them, previews are shown as unverified.
+   */
+  participantKeys?: KeyRing;
   /** Milliseconds per SLA second. Default 1000; tests and demos shrink it. */
   msPerSecond?: number;
   now?: () => number;
@@ -315,7 +341,7 @@ export function routingCheck(plan: Plan, group: ApprovalGroup): Pick<Routing, "a
   }
 }
 
-export function summarize(plan: Plan, group: ApprovalGroup, disclosures?: Disclosures): AskSummary {
+export function summarize(plan: Plan, group: ApprovalGroup, disclosures?: Disclosures, participantKeys?: KeyRing): AskSummary {
   if ((plan as { hatp: string }).hatp === "0.3") return summarizeReversal(plan as unknown as ReversalPlan, group);
   // holds-first: the real held amounts are in the signed plan, so those are what the human sees.
   const held = (b: Plan["branches"][number]) => plan.holds?.branches[b.branchId]?.amount;
@@ -327,14 +353,20 @@ export function summarize(plan: Plan, group: ApprovalGroup, disclosures?: Disclo
     }
     return [...totals].map(([currency, value]) => ({ currency, value: exact(value) }));
   };
+  // Whether each preview is what it claims was settled before this ask was rendered (decideVote).
+  const previewOf = (b: Plan["branches"][number]): { preview?: AskPreview } => {
+    const p = branchPreview(b, disclosures);
+    return p ? { preview: { certainty: p.certainty, effect: p.effect, verified: !!participantKeys, irreversible: b.tier === "final" } } : {};
+  };
   const shown = (b: Plan["branches"][number]) => held(b) ?? b.amount;
   const most = (b: Plan["branches"][number]) => held(b) ?? (b.amount && { ...b.amount, value: withTolerance(b.amount.value, plan.tolerance?.amountPercent) });
   return {
     onBehalfOf: plan.onBehalfOf,
+    ...(plan.fromCall !== undefined ? { fromCall: plan.fromCall } : {}),
     initiator: plan.initiator,
     deadline: plan.deadline,
     decideBy: group.decideBy,
-    lines: plan.branches.map((b) => ({ participant: b.participant, tool: b.operation.tool, arguments: opened(b.operation.arguments, disclosures), amount: shown(b), settles: b.settles, tier: b.tier })),
+    lines: plan.branches.map((b) => ({ participant: b.participant, tool: b.operation.tool, arguments: opened(b.operation.arguments, disclosures), amount: shown(b), settles: b.settles, tier: b.tier, ...previewOf(b) })),
     totals: sum(shown),
     maxTotals: sum(most),
     ...(plan.allowMultipleFinal ? { halfDone: halfDoneRisk(plan).map((r) => ({ ifFails: step(r.ifFails), leavesDone: r.leavesDone.map(step) })) } : {}),
@@ -366,7 +398,7 @@ function summarizeReversal(plan: ReversalPlan, group: ApprovalGroup): AskSummary
  * Escalation order: the delegates of the human who just missed their SLA come first, then the
  * remaining candidates in rank order. Each human is asked at most once per approval group.
  */
-function escalationOrder(directory: Directory, candidates: string[]) {
+export function escalationOrder(directory: Directory, candidates: string[]) {
   const used = new Set<string>();
   return (after?: string): string | undefined => {
     const delegates = after ? directory.get(after)?.delegates ?? [] : [];
@@ -625,14 +657,21 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
     return { approvals, rejected };
   }
 
-  async function decideVote(req: PrepareRequest): Promise<Vote> {
-    const no = (code: string, message: string, routing?: Routing): Vote => ({ vote: "no", reason: { code, message }, receipt: receipt("prepare", req, "no", { code, routing }) });
+  async function decideVote(req: PrepareRequest, from: RequestContext = {}): Promise<Vote> {
+    const org = from.caller?.startsWith("agent://") ? orgOf(from.caller) : undefined;
+    // Signed into the receipt too: the plan itself doesn't say which coordinator sent it.
+    const coordinator = org ? from.caller : undefined;
+    const no = (code: string, message: string, routing?: Routing): Vote => ({ vote: "no", reason: { code, message }, receipt: receipt("prepare", req, "no", { code, routing, coordinator }) });
     if (planDigest(req.plan) !== req.planDigest) return no("PLAN_MISMATCH", "plan digest does not match plan");
     // A human approves only what they can see: every sealed value must be disclosed to the gateway (spec §8.6).
     for (const b of (req.plan as Plan).branches ?? []) {
-      const a = b.operation?.arguments;
-      const problem = isSealed(a) ? disclosureProblem(a.sealed, req.disclosures?.[a.sealed]) : undefined;
-      if (problem) return no("PLAN_MISMATCH", `branch ${b.branchId}'s arguments are sealed: ${problem}`);
+      for (const s of sealsIn([b.operation?.arguments, b.preview])) {
+        const problem = disclosureProblem(s, req.disclosures?.[s]);
+        if (problem) return no("PLAN_MISMATCH", `branch ${b.branchId}'s values are sealed: ${problem}`);
+      }
+      // Nor are they shown a preview that isn't the participant's own, for exactly this branch (spec §5.6).
+      const preview = b.preview === undefined ? undefined : planPreviewProblem(branchPreview(b, req.disclosures)!, req.plan, b, { keys: opts.participantKeys });
+      if (preview) return no("PLAN_INVALID", `branch ${b.branchId}'s preview: ${preview}`);
     }
     let group: ApprovalGroup;
     let candidates: string[];
@@ -663,7 +702,8 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
     };
     inflight.set(key, { ctl: txnCtl, reschedule });
     const roleAddress = group.address.split("?")[0];
-    const summary = summarize(req.plan, group, req.disclosures);
+    const summary = summarize(req.plan, group, req.disclosures, opts.participantKeys);
+    if (org) summary.coordinator = { id: from.caller!, org, unverified: (["initiator", "onBehalfOf"] as const).filter((k) => req.plan[k] !== undefined && orgOf(req.plan[k]) !== org) };
 
     reschedule();
     const { approvals, rejected } = await askUntilDecided<Approval>({
@@ -703,7 +743,7 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
 
     const approved = approvals.filter((a) => a.decision === "approve").length;
     if (approved >= required && rejected === 0) {
-      return { vote: "yes", approvals, receipt: receipt("prepare", req, "yes", { approvers: approvals.map((a) => a.approver), routing: signedRouting(routing, asked) }) };
+      return { vote: "yes", approvals, receipt: receipt("prepare", req, "yes", { approvers: approvals.map((a) => a.approver), routing: signedRouting(routing, asked), coordinator }) };
     }
     const code = rejected > 0 ? "REJECTED" : expired ? "DEADLINE_EXCEEDED" : "QUORUM_UNREACHABLE";
     return { ...no(code, `${approved}/${required} approvals, ${rejected} rejections`, signedRouting(routing, asked)), approvals };
@@ -884,7 +924,7 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
 
     recover(items) {
       const result: GatewayRecovery = { votes: [], reasked: [], withdrawn: 0, late: 0 };
-      const pending = new Map<string, { req: PrepareRequest; until: number }>();
+      const pending = new Map<string, { req: PrepareRequest; until: number; caller?: string }>();
       const votes = new Map<string, { vote: Vote; until: number }>();
       const ended = new Set<string>();
       for (const item of items) {
@@ -909,7 +949,7 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
           continue;
         }
         // The asks died with the old process: ask again, under the same signed deadline.
-        const entry: Deferred = { settled: decideVote(p.req), until: p.until };
+        const entry: Deferred = { settled: decideVote(p.req, { caller: p.caller }), until: p.until };
         deferred.set(key, entry);
         settleLogged(key, entry);
         result.reasked.push(key);
@@ -934,20 +974,20 @@ export function createHumanGateway(opts: HumanGatewayOptions): HumanGateway {
       return { inflight: [...inflight.keys()], cutoffs: [...cutoffs.keys()] };
     },
 
-    async prepare(req: PrepareRequest): Promise<Vote> {
+    async prepare(req: PrepareRequest, from: RequestContext = {}): Promise<Vote> {
       const key = `${req.txnId}/${req.branchId}`;
       const known = deferred.get(key);
       if (known) return known.vote ?? pendingVote(req); // a repeated prepare asks nobody twice
-      if (!opts.pending) return decideVote(req);
+      if (!opts.pending) return decideVote(req, from);
       const group = req.plan.approvals?.find((g) => `approval:${g.groupId}` === req.branchId);
-      const entry: Deferred = { settled: decideVote(req), until: group ? Date.parse(group.decideBy) : now() };
+      const entry: Deferred = { settled: decideVote(req, from), until: group ? Date.parse(group.decideBy) : now() };
       entry.settled.then((v) => { entry.vote = v; }, () => {});
       let timer: ReturnType<typeof setTimeout> | undefined;
       const early = await Promise.race([entry.settled, new Promise<undefined>((r) => { timer = setTimeout(() => r(undefined), opts.pending!.afterMs ?? 0); })]);
       clearTimeout(timer);
       if (early) return early;
       deferred.set(key, entry);
-      persist({ kind: "pending", key, req, until: entry.until });
+      persist({ kind: "pending", key, req, until: entry.until, ...(from.caller !== undefined ? { caller: from.caller } : {}) });
       settleLogged(key, entry);
       log(`no decision yet for ${key}: voting pending`);
       return pendingVote(req);
