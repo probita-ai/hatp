@@ -2,7 +2,7 @@
 
 **Status:** Working draft. Not stable. Breaking changes expected.
 **Date:** 2026-10-25
-**Scope of this version:** Discovery, Transactions, Evidence. (Async asks are deferred to v0.2 and live calls to v0.4; see §11.)
+**Scope of this version:** Discovery, Transactions, Evidence. Asks, the Journal, the A2A binding and live sessions have their own documents: [hatp-asks.md](hatp-asks.md), [hatp-journal.md](hatp-journal.md), [hatp-a2a-v1.md](hatp-a2a-v1.md) and [hatp-calls.md](hatp-calls.md).
 **Name:** HATP stands for Human-Agent Transaction Protocol.
 
 ---
@@ -34,7 +34,7 @@ The central idea: **a human approval is a vote in a two-phase commit.** A transa
 
 ### 1.2 Non-goals for v0.1
 
-Payments (see AP2), agent identity issuance (see IETF agent identity drafts), memory portability, serializable isolation across participants, and live voice/video sessions (v0.4).
+Payments (see AP2), agent identity issuance (see IETF agent identity drafts; §4.6 only checks identities an organisation vouches for), memory portability, and serializable isolation across participants.
 
 ### 1.3 Conventions
 
@@ -201,7 +201,13 @@ where `{org}` is the organisation part of its `human://` addresses. It tells an 
       "keys": [{ "kid": "https://directory.acme.com#2026-1", "kty": "OKP", "crv": "Ed25519", "x": "…" }] }
   ],
   "directory": { "participant": "mcp://gateway.acme.com/hatp", "mcp": "https://gateway.acme.com/mcp" },
-  "gateway":   { "participant": "mcp://gateway.acme.com/hatp", "mcp": "https://gateway.acme.com/mcp" }
+  "gateway":   { "participant": "mcp://gateway.acme.com/hatp", "mcp": "https://gateway.acme.com/mcp",
+                 "a2a": "https://gateway.acme.com/.well-known/agent-card.json",
+                 "keys": [{ "kid": "mcp://gateway.acme.com/hatp#key-1", "kty": "OKP", "crv": "Ed25519", "x": "…" }] },
+  "agents": [
+    { "id": "agent://acme.com/coordinator", "roles": ["coordinator"],
+      "keys": [{ "kid": "agent://acme.com/coordinator#key-1", "kty": "OKP", "crv": "Ed25519", "x": "…" }] }
+  ]
 }
 ```
 
@@ -211,6 +217,8 @@ where `{org}` is the organisation part of its `human://` addresses. It tells an 
 | `issuers` | Who may sign this organisation's Human Cards (§4.2), with their Ed25519 public keys. At least one. |
 | `directory` | Optional. Serves `hatp/directory/resolve` (§4.4): `participant` is its URI, `mcp` where to open an MCP session (§9). |
 | `gateway` | Optional. The Human Gateway a coordinator sends this organisation's approval groups to (§6.3). |
+| `a2a`, `keys` (of either) | Optional. Its A2A Agent Card ([hatp-a2a-v1.md](hatp-a2a-v1.md)), and its signing keys. Where `keys` is given, consumers MUST verify the endpoint's signatures against it, not against keys the endpoint advertises itself. |
+| `agents` | Optional. The agents that act for this organisation towards others, with their keys (§4.6). `roles` holds `coordinator` (may drive transactions) and `initiator` (may submit plans to another organisation's coordinator). |
 
 Requirements:
 
@@ -218,6 +226,46 @@ Requirements:
 - Consumers MUST verify Human Cards for `{org}` only against keys listed in `issuers`, or keys pinned out of band.
 - The document MUST NOT contain people, contact details, or workload. Those stay in the Directory and the Gateway (§4.2).
 - Publishers SHOULD set `Cache-Control`; consumers SHOULD honour it and re-fetch when a card's `kid` is unknown, so keys can rotate.
+- Every agent in `agents` MUST be in `{org}`'s own `agent://` namespace, and every `kid` in its owner's. Consumers MUST reject a document that vouches for anyone else's.
+
+### 4.6 Trust across organisations
+
+A Human Gateway that takes requests from any coordinator lets strangers ring its people. Within one organisation the transport usually settles who is calling. Between organisations two questions remain: is this really who it says, and may they do this here? HATP answers the first with **signed agent identities** and the second with the receiver's own list.
+
+**The caller proof.** Each request carries one, signed by the calling agent:
+
+```json
+{ "type": "hatp.request", "method": "hatp/txn/prepare", "audience": "mcp://gateway.acme.com/hatp",
+  "paramsDigest": "sha256:…", "caller": "agent://travel.example/coordinator",
+  "issuedAt": "2026-10-25T18:00:00Z", "expiresAt": "2026-10-25T18:02:00Z", "nonce": "…",
+  "signature": { "alg": "Ed25519", "kid": "agent://travel.example/coordinator#key-1", "sig": "…" } }
+```
+
+`paramsDigest` is SHA-256 over the JCS of the request's parameters as sent, without the proof. Over MCP the proof travels in `_meta["hatp/caller"]` (§9), over A2A beside the parameters ([hatp-a2a-v1.md](hatp-a2a-v1.md) §2).
+
+**Who it is.** A receiver that serves other organisations MUST, before acting on a request:
+
+1. refuse a caller whose organisation it hasn't listed as a partner. It MUST NOT fetch anything from an unlisted domain;
+2. check that the proof names this method, these parameters and itself as `audience`, that it is current (RECOMMENDED: valid for at most 5 minutes, 60 s of clock difference allowed), and that its nonce wasn't used before;
+3. take the caller's keys from the discovery document of the caller's own domain (§4.5), or a pinned copy, and verify the signature under §8.2. If the document can't be fetched, the request is refused;
+4. check that the document gives the agent the role the request needs: `initiator` to submit a plan (`hatp/txn/begin`, `hatp/call/upgrade`) or follow one, `coordinator` for every other `hatp/txn/*`.
+
+A cached document is also how late a revoked key is noticed, so receivers SHOULD NOT cache one for more than a few minutes (the reference SDK: 5).
+
+**What it may do.** The receiver's list MAY limit each partner to certain agents, to certain actions its humans can be asked to approve (`requirement.action`), and to a largest total per currency, tolerance included, for one plan. A currency without a limit is then refused. Past a limit the answer is `AUTHORITY_INSUFFICIENT`. These limits come on top of the humans' own authority (§6.3) and never widen it. They apply to the amounts a plan declares; that a plan declares its real cost is for participants to check (§7.1).
+
+**Whose transaction it is.** The first request that carries a transaction's Plan binds the transaction to the caller's organisation. After that:
+
+- a request about it from any other organisation is refused, even with the right `txnId` and digest;
+- any coordinator of the same organisation may take over (§6.1);
+- a `decisionRecord` (§7.3) MUST verify as signed by a coordinator of that organisation;
+- a `commit` for a transaction the receiver doesn't know is refused, never adopted. The binding SHOULD be as durable as the participant's own state.
+
+**What the human sees.** A Human Gateway MUST show the approver the verified coordinator when its organisation isn't their own, and mark `initiator` and `onBehalfOf` as unverified when they belong to another organisation than the coordinator: they are then only its word. The gateway's prepare receipt names the coordinator (§8.3).
+
+**In the other direction**, a coordinator knows a foreign gateway or participant by the `keys` in its organisation's discovery document (§4.5).
+
+A refused request gets `CALLER_UNTRUSTED`. It says nothing about earlier attempts (§5.3). Mutual TLS or a future IETF agent identity can be used underneath, but neither replaces the proof: they authenticate a connection, and the proof a single request.
 
 ---
 
@@ -317,11 +365,11 @@ This is the same rule production transaction managers enforce. Narayana, the JBo
 - **Half done.** If a later `final` step fails after an earlier one took effect, the transaction can't be rolled back, and capturing the holds would pay for something incomplete. The coordinator does neither. It records a `half-done` event (the failed step, the `final` steps done, those not run, and the recovery options), leaves the compensate steps and the holds as they stand, holds live, and ends in `NEEDS_ATTENTION`. The options (`roll-back` the rest, `capture-holds`, `undo-final` where a provider can) are offered, never taken: each is a new action that needs fresh consent, as in §6.5. A coordinator that recovers from its log (§6.1) reaches the same state.
 - A verifier MUST reject a record with more than one `final` branch whose Plan doesn't set `allowMultipleFinal`, or has no approval group (§8.5).
 
-**A `final` step in doubt.** If the `final` commit gets no answer, the effect may or may not have happened: the airline may have ticketed the seat and the response got lost. Capturing the holds and voiding them would each be a guess. The coordinator MUST NOT treat the missing answer as a failure. Instead it:
+**A `final` step in doubt.** If the `final` commit gets no answer, the effect may or may not have happened: the airline may have ticketed the seat and the response got lost. Capturing the holds and voiding them would each be a guess. The coordinator MUST NOT treat the missing answer as a failure. Nor may it treat as one `OUTCOME_UNKNOWN`, or `CALLER_UNTRUSTED`: that refuses one attempt at the door, and an earlier one may have been let in and run. Instead it:
 
 1. moves to `IN_DOUBT` and leaves every hold in place, renewing leases as usual (§7.5);
 2. retries the same `commit` with backoff. Commit is idempotent on `txnId` and `branchId` (§7), so a repeat is safe and doubles as a status query; a participant that is still running the first commit MUST answer the repeat with the result of that commit, not run the effect again;
-3. on a result, continues with step 3 (capture). On an HATP error, which proves the effect did not happen, it rolls back as for any failure. If the outcome is still unknown at the **escalation time**, it ends in `NEEDS_ATTENTION` with the holds still live, so a human can capture or void them. Which wrong guess costs more (a refund, or an unpaid ticket) is a business decision, not a protocol one.
+3. on a result, continues with step 3 (capture). On any other HATP error, which proves the effect did not happen, it rolls back as for any failure. If the outcome is still unknown at the **escalation time**, it ends in `NEEDS_ATTENTION` with the holds still live, so a human can capture or void them. Which wrong guess costs more (a refund, or an unpaid ticket) is a business decision, not a protocol one.
 
 **Escalation time and lead time.** A human needs time to act, often hours, not the seconds phase 2 takes. The escalation time is the earliest hold horizon minus `escalation.leadSeconds`, minus the estimated phase-2 duration and the safety margin (or `escalation.escalateBy`, when the plan carries one, §5.4). Card authorizations are the usual case: they are `hold` participants with a fixed horizon (for example Stripe's `capture_before`), renewable only if an extended authorization was requested when the card was authorised. A card participant SHOULD report that fixed end as its `holdHorizon`, and a Plan with such a hold and a `final` step SHOULD set `escalation.leadSeconds`.
 
@@ -605,9 +653,12 @@ Result: `{ "lockToken": "…", "fencingToken": 1874, "expiresAt": "…" }`.
 
 ### 7.8 `hatp/txn/begin` (initiator → coordinator)
 
-`{ "plan": { … } }` → `{ "txnId", "planDigest", "state": "PREPARING" }`. The coordinator MUST validate the Plan (schema, single `final`, deadlines in the future, all participants reachable and advertising the declared tier) before accepting it.
+`{ "plan": { … } }` → `{ "txnId", "planDigest", "state": "PREPARING" }`. The coordinator MUST validate the Plan (schema, single `final`, deadlines in the future) before accepting it. A participant that can't be reached, or doesn't offer the declared tier, fails the transaction, not the request.
 
-The final result (via `hatp/txn/status` or a completion notification) includes the **Transaction Record** (§8.5).
+- The coordinator MUST know who is calling (§4.6, or the transport within one organisation). It MUST refuse a Plan whose `initiator` isn't the caller, or whose `onBehalfOf` is in another organisation than the caller, with `CALLER_UNTRUSTED`: an organisation speaks only for its own people.
+- The initiator follows the transaction with `hatp/txn/status` and `{ "txnId" }`, without a `branchId`. The answer is `{ "txnId", "planDigest", "state" }`, plus the **Transaction Record** (§8.5) as `record` once it has ended, or `error` if the coordinator couldn't run it. Only the agent that submitted a plan can follow it; anyone else gets `TXN_UNKNOWN`.
+- `begin` is idempotent: the same Plan again gives the current state. Another Plan under the same `txnId` is refused with `INVALID_STATE`.
+- `planDigest` here is that of the Plan as submitted. The coordinator may complete it before anyone votes (§5.4, §5.6), so the digest participants sign is the one in the record.
 
 ### 7.9 `hatp/txn/estimate` (Human Gateway, phase 0)
 
@@ -683,6 +734,7 @@ The prepare receipt from a Human Gateway also carries `detail.routing`, one per 
 - `requirement` is the group's requirement as written. `planTotals` is the Plan's total per currency, and `checked` is what authority was checked against (§6.3).
 - `checked` is `"absent"` when no amount check ran: the Plan states no amounts, or it was rejected first. This is never a pass.
 - `humans` MUST list everyone the address matched, including when nobody was eligible. `result` is `asked`, `eligible` (eligible, not asked) or `excluded`. An excluded human names the first `rule` that excluded them: `separation-of-duties`, `address`, `skill`, `authority`, `currency`, `assurance` or `offline`.
+- When the binding verified which coordinator sent the request (§4.6), a Human Gateway's prepare receipt names it in `detail.coordinator`. The Plan doesn't say who coordinates it.
 - A journaled call ([Journal](hatp-journal.md) J§5.2) has no plan. Its receipts carry `callDigest` in place of `planDigest`, use `txnId` = the `runId` and `branchId` = the `entryId`, and add the phases `execute` (the call ran) and `check` (a reversal was checked without changing anything).
 - For verifiers outside the organisation (§4.2), the gateway MAY replace the `id` of humans who were not asked with stable pseudonyms and drop their `detail`. It does this before signing, because a receipt can't be changed afterwards.
 
@@ -798,7 +850,11 @@ An MCP server becomes an HATP participant by advertising the `ai.probita/human-g
 - **Timeouts:** a Human Gateway answers `prepare` only when the humans decide. Coordinators MUST NOT apply a short default request timeout to `prepare`. They SHOULD wait until the plan's `deadline`, unless the gateway returns a `pending` vote.
 - Deferred votes use MCP server-to-client notifications where the transport supports them (Streamable HTTP); otherwise the coordinator polls.
 
-An A2A binding (for transactions that cross organisations, where the coordinator itself is a remote agent) is planned for v0.4.
+**Across organisations.**
+
+- A request to a server that checks callers carries the caller proof (§4.6) in `_meta["hatp/caller"]`. `paramsDigest` covers the parameters without `_meta`.
+- A server that takes plans (`hatp/txn/begin`, §7.8) advertises the role `coordinator`, and one that hosts live sessions ([hatp-calls.md](hatp-calls.md)) the role `calls`. Both need to know who is calling.
+- Where no MCP session can be opened, the same requests travel over A2A: [hatp-a2a-v1.md](hatp-a2a-v1.md).
 
 ---
 
@@ -829,7 +885,9 @@ JSON-RPC errors use code `-32050` with `data.hatpCode`:
 | `UNDO_VERSION_REQUIRED` | A journal compensation carried neither `ifVersion` nor `force` |
 | `UNDO_UNVERIFIED` | A reversal through an app's user interface ran but couldn't be confirmed |
 | `UNDO_POLICY_BLOCKED` | The Recorder's autonomy policy blocks this call |
-| `OUTCOME_UNKNOWN` | A journal participant can't tell whether a call or compensation took effect, since it was running when the participant stopped. The only code that doesn't mean "not performed" |
+| `OUTCOME_UNKNOWN` | A journal participant can't tell whether a call or compensation took effect, since it was running when the participant stopped. Doesn't mean "not performed" |
+| `CALLER_UNTRUSTED` | Who is calling, or their right to make this request, could not be verified (§4.6). This attempt did nothing; it says nothing about earlier ones |
+| `CALL_UNKNOWN`, `MEDIA_INCOMPATIBLE` | Live sessions ([hatp-calls.md](hatp-calls.md) §7) |
 | `RUN_UNKNOWN` | No such run, or the caller may not see it |
 | `PREVIEW_STALE` | A call or branch approved over a preview no longer matches it: the record moved, or the preview was used, expired or isn't the caller's. Nothing was done (§5.6, [Journal](hatp-journal.md) J§7.1) |
 
@@ -838,6 +896,9 @@ JSON-RPC errors use code `-32050` with `data.hatpCode`:
 | Threat | Mitigation |
 |---|---|
 | Malicious or buggy coordinator commits without votes | Participants receive a signed `decisionRecord` with commit; every vote is signed over the plan digest; records are verifiable offline. |
+| A stranger drives a gateway or participant, or rings its people | Other organisations are refused unless listed; each request is signed, for one receiver, one request and a few minutes (§4.6). |
+| A partner interferes with another's transaction, or passes off another's names as its own | Transactions are bound to the organisation that opened them; names a coordinator can't vouch for are shown as unverified (§4.6). |
+| A cloned voice, or a misheard "yes", authorises an action | Nothing said on a call is an Approval; an upgrade needs the human's passkey over the exact plan ([hatp-calls.md](hatp-calls.md) §6). |
 | Approval replay on a different action | Approvals sign `planDigest` and a nonce; gateways reject reuse. |
 | Target changes between approval and commit | `compensate` and `final` participants return `preconditions` at prepare and refuse a commit if a version or scope changed (§7.3); the transaction rolls back. |
 | Agent forges or inflates authority claims | Authority is enforced by the Human Gateway against org policy, never by the agent. |
@@ -872,8 +933,10 @@ Asks are what humans approve, so they are a prime target. A Human Gateway MUST r
   - Done: A2H and CHEQ as delivery channels behind a Human Gateway, with HATP's quorum, escalation and delegation the ones that count ([hatp-asks.md](hatp-asks.md) §8).
   - Done: a decision that reaches the gateway after its ask was withdrawn is recorded as a signed `hatp.late-decision`, never as an Approval ([hatp-asks.md](hatp-asks.md) §8.1).
 - **v0.4 — Live sessions and cross-organisation work.**
-  - `hatp/call/*`: SIP-style live sessions where any party (`human://` or `agent://`) can dial any other. Format is negotiated per pair: voice or video with a human, a structured data channel between agents, mixed for conferences. Transfer, conference, hold, and *upgrade-to-transaction* (a spoken "yes" becomes a passkey-confirmed Approval).
-  - Cross-organisation trust and the A2A binding.
+  - Done: previews in transaction Plans ([#62](https://github.com/probita-ai/hatp/issues/62), §5.6).
+  - Done: cross-organisation trust with signed agent identities ([#50](https://github.com/probita-ai/hatp/issues/50), §4.6).
+  - Done: the A2A binding ([#49](https://github.com/probita-ai/hatp/issues/49), [hatp-a2a-v1.md](hatp-a2a-v1.md)).
+  - Done: live sessions, `hatp/call/*` ([#48](https://github.com/probita-ai/hatp/issues/48), [hatp-calls.md](hatp-calls.md)): signalling between any two parties, media settled per pair, hold, transfer, conference, and an upgrade that turns a conversation into a passkey-confirmed transaction.
 - **v0.3.** The Journal: undo for agents that act without a plan, reversibility-gated autonomy, and reversal of committed work with human approval ([hatp-journal.md](hatp-journal.md)).
   - Done: design review ([#54](https://github.com/probita-ai/hatp/issues/54)). `ask` uses `hatp/ask/approve`, Journal messages carry `"hatp": "0.3"`, and whoever asks for an undo never approves it. The changes to this document are folded in.
   - Done: Journal types in [schemas/hatp.schema.json](schemas/hatp.schema.json).
@@ -896,7 +959,7 @@ Asks are what humans approve, so they are a prime target. A Human Gateway MUST r
 ## 12. Open issues
 
 1. **Coordinator recovery details.** Resolved: the log format and recovery rules are in §6.1.
-2. **Cross-org trust.** How a Human Gateway in org A trusts a coordinator in org B (mutual TLS, signed agent identities, or IETF agent identity drafts).
+2. **Cross-org trust.** Resolved for v0.4: signed agent identities that the caller's own domain vouches for, and a list the receiver keeps (§4.6). Mutual TLS stays possible underneath. An IETF agent identity format, once there is one, could take the place of the caller proof.
 3. **Partial approvals.** Resolved: HATP has no `approve_with_constraints`. "Approve up to $800" is a rejection with a reason, and the coordinator makes a new plan under a new digest. An Approval always covers exactly the digest the human saw.
 4. **Quotes in `parallel` mode.** Resolved: participants do not quote during prepare, because a quote arriving after the digest is fixed can't be signed. The ask shows the most the approval allows (§10.3), and Plans that need final amounts signed use `approval-first` or `holds-first` (§5.4).
 5. **Relationship with Twilio A2H.** Resolved: an A2H gateway is a delivery channel behind a Human Gateway. It carries one ask to one human the gateway chose; quorum, escalation and delegation stay with HATP ([hatp-asks.md](hatp-asks.md) §8.2).
@@ -911,7 +974,8 @@ Asks are what humans approve, so they are a prime target. A Human Gateway MUST r
 | Narayana (JBoss transaction manager), last resource commit optimisation | Precedent for the one-`final` rule (§5.3): one one-phase resource per transaction by default; enabling more is documented as "transactionally unsafe". See the [JBoss EAP LRCO overview](https://docs.redhat.com/en/documentation/JBoss_Enterprise_Application_Platform/5/html/administration_and_configuration_guide/lrco-overview) and the [Transactions Development Guide, ch. 3](https://docs.redhat.com/en/documentation/red_hat_jboss_enterprise_application_platform/5/html/transactions_development_guide/chap-transactions_jta_programmers_guide-test). |
 | Fencing tokens (Kleppmann, *Designing Data-Intensive Applications*) | §7.6 locks. |
 | MCP (Anthropic / AAIF) | Transport binding (§9); operations reference MCP tools. |
-| A2A (Linux Foundation) | Agent Cards extended in §4.3. |
+| A2A (Linux Foundation) | Agent Cards extended in §4.3; binding for other organisations in [hatp-a2a-v1.md](hatp-a2a-v1.md). |
+| SIP (RFC 3261) | Model for live sessions ([hatp-calls.md](hatp-calls.md)): signalling apart from media, offer and answer. |
 | IETF draft-sato-soos-hem | Human escalation lifecycle; no role/skill routing, quorum, or plan-bound signatures. |
 | IETF draft-rosenberg-cheq | Signed human confirmation of individual actions; can serve as a delivery mechanism. |
 | Twilio A2H | Typed agent-to-human intents over channel gateways; candidate delivery layer. |

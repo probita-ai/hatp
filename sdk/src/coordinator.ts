@@ -12,7 +12,7 @@ import { disclosureProblem, isSealed, seal, sealsIn, withoutDisclosures } from "
 import type { Disclosures } from "./sealing.ts";
 import { setLongTimeout } from "./timers.ts";
 import type { LongTimer } from "./timers.ts";
-import { HatpError } from "./types.ts";
+import { HatpError, provesNotPerformed } from "./types.ts";
 import { verifyHumanSignature } from "./webauthn.ts";
 import type { Approval, ApprovalGroup, CommitResult, HumanCard, Precondition, BranchState, Decision, HeldBranch, Participant, Plan, Quote, Receipt, RecoveryOption, Routing, TransactionRecord, TxnEvent, TxnState, Vote } from "./types.ts";
 
@@ -729,10 +729,10 @@ export function createCoordinator(opts: CoordinatorOptions) {
             outcome = "committed";
             break;
           } catch (e) {
-            if (!(e instanceof HatpError)) continue;
+            if (!provesNotPerformed(e)) continue;
             branchState[b.branchId] = "FAILED";
             outcome = "failed";
-            message = e.message;
+            message = (e as Error).message;
             break;
           }
         }
@@ -795,9 +795,9 @@ export function createCoordinator(opts: CoordinatorOptions) {
           emit("resolved", { branchId: b.branchId, outcome: "committed", attempt });
           return "committed";
         } catch (e) {
-          if (e instanceof HatpError) {
+          if (provesNotPerformed(e)) {
             emit("resolved", { branchId: b.branchId, outcome: "failed", attempt });
-            return { failed: e.message };
+            return { failed: (e as Error).message };
           }
           emit("in-doubt-retry", { branchId: b.branchId, attempt, message: (e as Error).message });
         }
@@ -813,7 +813,7 @@ export function createCoordinator(opts: CoordinatorOptions) {
       } catch (e) {
         let message = (e as Error).message;
         // Only an answer from the participant (an HATP error) proves the effect did not happen.
-        if (b.tier === "final" && !(e instanceof HatpError)) {
+        if (b.tier === "final" && !provesNotPerformed(e)) {
           const outcome = await resolveInDoubt(b, message);
           if (outcome === "committed") {
             state = "COMMITTING";
@@ -976,7 +976,7 @@ export function createCoordinator(opts: CoordinatorOptions) {
               try { opts.onDeviation?.({ txnId, ...deviation }); } catch { /* as in a live run */ }
             }
           } catch (e) {
-            failure = { branchId: b.branchId, message: (e as Error).message, known: e instanceof HatpError };
+            failure = { branchId: b.branchId, message: (e as Error).message, known: provesNotPerformed(e) };
             break;
           }
         }

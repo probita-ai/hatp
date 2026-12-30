@@ -172,6 +172,8 @@ export interface Plan {
    * which steps could end half done. Like Narayana's `allowMultipleLastResources`, it is off by default.
    */
   allowMultipleFinal?: boolean;
+  /** The live session this plan was agreed on (spec/hatp-calls.md §6). Written by the call service. */
+  fromCall?: string;
   /** txnId of the transaction this one recovers from (spec §6.5). */
   recoveryOf?: string;
   /** What the principal consented to in advance, should recovery be needed. */
@@ -454,6 +456,11 @@ export type HatpCode =
   | "COMMIT_FAILED"
   | "PRECONDITION_CHANGED"
   | "NOT_SUPPORTED"
+  /** The caller, or its right to make this request, could not be verified (spec §4.6). Says nothing about earlier attempts. */
+  | "CALLER_UNTRUSTED"
+  // Live sessions (spec/hatp-calls.md §7)
+  | "CALL_UNKNOWN"
+  | "MEDIA_INCOMPATIBLE"
   | "ACTION_MISMATCH"
   | "APPROVAL_REQUIRED"
   | "APPROVAL_INVALID"
@@ -466,6 +473,14 @@ export type HatpCode =
   | "PREVIEW_STALE"
   | "UNDO_POLICY_BLOCKED"
   | "RUN_UNKNOWN";
+
+/**
+ * Whether an error is an answer that the effect did not happen. OUTCOME_UNKNOWN says it may have, and
+ * CALLER_UNTRUSTED refuses only this attempt: an earlier one may have been let in and run (spec §5.3).
+ */
+export function provesNotPerformed(e: unknown): boolean {
+  return e instanceof HatpError && e.code !== "OUTCOME_UNKNOWN" && e.code !== "CALLER_UNTRUSTED";
+}
 
 export class HatpError extends Error {
   code: HatpCode;

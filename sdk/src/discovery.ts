@@ -8,6 +8,20 @@ export interface OrgEndpoint {
   participant: string;
   /** Where to open an MCP session to it. */
   mcp?: string;
+  /** Its A2A Agent Card (spec/hatp-a2a-v1.md), for organisations that reach it over A2A. */
+  a2a?: string;
+  /** Its signing keys. When given, they are what its receipts must verify against, not what the server says itself. */
+  keys?: Jwk[];
+}
+
+/** An agent the organisation vouches for (spec §4.6). */
+export interface OrgAgent {
+  /** `agent://{org}/{name}`, in the document's own organisation. */
+  id: string;
+  /** `coordinator`: may drive transactions. `initiator`: may submit plans to another organisation's coordinator. Others may still call. */
+  roles?: ("coordinator" | "initiator")[];
+  /** Retired and revoked keys stay listed (spec §8.2). */
+  keys: Jwk[];
 }
 
 export interface OrgDiscovery {
@@ -20,6 +34,8 @@ export interface OrgDiscovery {
   directory?: OrgEndpoint;
   /** Human Gateway that answers for this organisation's approval groups (§6.3). */
   gateway?: OrgEndpoint;
+  /** Agents that act for this organisation towards others, with their public keys (spec §4.6). */
+  agents?: OrgAgent[];
 }
 
 export const WELL_KNOWN_PATH = "/.well-known/human-card.json";
@@ -47,10 +63,20 @@ export function validateDiscovery(doc: unknown, org: string): OrgDiscovery {
       if (k?.kty !== "OKP" || k.crv !== "Ed25519" || typeof k.x !== "string" || typeof k.kid !== "string") fail(`issuer ${i.id}: keys must be Ed25519 JWKs with a kid`);
     }
   }
+  const ed25519 = (k: Jwk, owner: string) => k?.kty === "OKP" && k.crv === "Ed25519" && typeof k.x === "string" && typeof k.kid === "string" && k.kid.startsWith(`${owner}#`);
+  if (d.agents !== undefined && !Array.isArray(d.agents)) fail("agents must be a list");
+  for (const a of d.agents ?? []) {
+    // A domain vouches only for its own agents.
+    if (typeof a?.id !== "string" || !a.id.toLowerCase().startsWith(`agent://${org.toLowerCase()}/`)) fail(`agent ${String(a?.id)} is not one of ${org}'s`);
+    if (a.roles !== undefined && (!Array.isArray(a.roles) || a.roles.some((r) => r !== "coordinator" && r !== "initiator"))) fail(`agent ${a.id}: roles are coordinator and initiator`);
+    if (!Array.isArray(a.keys) || !a.keys.length || !a.keys.every((k) => ed25519(k, a.id))) fail(`agent ${a.id}: needs Ed25519 keys with kids in its own namespace`);
+  }
   for (const [name, e] of [["directory", d.directory], ["gateway", d.gateway]] as const) {
     if (e === undefined) continue;
     if (typeof e.participant !== "string") fail(`${name}.participant required`);
     if (e.mcp !== undefined && !/^https:\/\//.test(e.mcp)) fail(`${name}.mcp must be an https URL`);
+    if (e.a2a !== undefined && !/^https:\/\//.test(e.a2a)) fail(`${name}.a2a must be an https URL`);
+    if (e.keys !== undefined && (!Array.isArray(e.keys) || !e.keys.length || !e.keys.every((k) => ed25519(k, e.participant)))) fail(`${name}.keys must be Ed25519 keys with kids in its own namespace`);
   }
   return d;
 }
@@ -58,12 +84,14 @@ export function validateDiscovery(doc: unknown, org: string): OrgDiscovery {
 export interface FetchDiscoveryOptions {
   /** Defaults to the global fetch. */
   fetch?: typeof fetch;
+  /** Default 10 000. */
+  timeoutMs?: number;
 }
 
 /** Fetches and validates an organisation's discovery document over HTTPS. */
 export async function fetchDiscovery(org: string, opts: FetchDiscoveryOptions = {}): Promise<OrgDiscovery> {
   const url = wellKnownUrl(org);
-  const res = await (opts.fetch ?? fetch)(url, { headers: { accept: "application/json" }, redirect: "error" });
+  const res = await (opts.fetch ?? fetch)(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000) });
   if (!res.ok) throw new HatpError("TXN_UNKNOWN", `${url}: HTTP ${res.status}`);
   return validateDiscovery(await res.json(), org);
 }

@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
-import { createSigner, hashObject, signObject } from "../src/index.ts";
+import { createCallService, createSigner, hashObject, signObject, signRequest } from "../src/index.ts";
 import type { Signature, Signer } from "../src/index.ts";
 import { buildWorld, tripPlan } from "./fixtures.ts";
 
@@ -146,4 +146,26 @@ test("hatp/journal/check results", () => {
   valid("JournalCheck", { undoable: true, conflict: null, receipt });
   invalid("JournalCheck", { undoable: true });
   invalid("JournalCheck", { undoable: false, conflict: { summary: "no version" }, receipt });
+});
+
+test("cross-organisation and live session types (v0.4)", async () => {
+  const agent = createSigner("agent://travel.example/coordinator");
+  const proof = signRequest(agent, { method: "hatp/txn/prepare", params: { a: 1 }, audience: crm.id });
+  valid("CallerProof", proof);
+  invalid("CallerProof", { ...proof, caller: "human://travel.example/eve" });
+  invalid("CallerProof", { ...proof, nonce: "" });
+
+  const doc = { hatp: "0.1", org: "travel.example", issuers: [{ id: "https://d.travel.example", keys: [agent.publicJwk] }], agents: [{ id: agent.id, roles: ["coordinator"], keys: [agent.publicJwk] }], gateway: { participant: crm.id, a2a: "https://crm.acme.com/card", keys: [crm.publicJwk] } };
+  valid("OrgDiscovery", doc);
+  invalid("OrgDiscovery", { ...doc, agents: [{ ...doc.agents[0], roles: ["admin"] }] });
+  invalid("OrgDiscovery", { ...doc, gateway: { ...doc.gateway, a2a: "http://crm.acme.com/card" } });
+  valid("Plan", tripPlan({ fromCall: "call_1" }));
+
+  const calls = createCallService({ id: crm.id, signer: crm });
+  const { callId } = await calls.invite({ to: "agent://b.example/x", offer: [{ kind: "data" }] }, { party: agent.id });
+  await new Promise((r) => setTimeout(r, 5));
+  const record = await calls.record({ callId }, { party: agent.id });
+  assert.equal(record.events.at(-1)!.type, "ended");
+  valid("CallRecord", record);
+  invalid("CallRecord", { ...record, events: [{ ...record.events[0], type: "consented" }] });
 });
